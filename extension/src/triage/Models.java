@@ -1,0 +1,217 @@
+package triage;
+
+import java.net.ConnectException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.*;
+
+/** Calls the AI models directly from the extension: Jev and Gemini decisions, a self-hosted Laya, and a text model
+ *  for payload ideas. No separate server. Keys come from Config and never appear in logs. */
+final class Models {
+    static final List<String> DECISION = List.of("jev", "gemini", "laya");
+    private static final String JEV = "https://api.typesafe.ai/v1/systemone";
+    private static final String GEMINI_DECIDE = "https://generativelanguage.googleapis.com/v1beta/decisions";
+    private static final String GEMINI_GEN = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent";
+
+    static final class ModelException extends Exception {
+        final boolean refused;
+        ModelException(String m, boolean refused) { super(m); this.refused = refused; }
+        ModelException(String m) { this(m, false); }
+    }
+
+    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(6)).build();
+
+    private record Reply(Map<?, ?> body, int status, long ms) {}
+
+    private Reply post(String url, String json, Map<String, String> headers) throws ModelException {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(60))
+                .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json));
+        headers.forEach(b::header);
+        long t0 = System.currentTimeMillis();
+        try {
+            HttpResponse<String> res = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+            long ms = System.currentTimeMillis() - t0;
+            Object parsed = Json.parse(res.body());
+            if (!(parsed instanceof Map<?, ?> m)) throw new ModelException("unexpected answer from " + host(url));
+            if (res.statusCode() == 400 && res.body().toLowerCase().contains("blocked"))
+                throw new ModelException("the model's filter refused this request", true);
+            if (res.statusCode() == 429) throw new ModelException("rate limit reached: wait a minute, or rank fewer requests");
+            if (res.statusCode() != 200) throw new ModelException("HTTP " + res.statusCode() + " from " + host(url) + ": " + errorText(m));
+            return new Reply(m, res.statusCode(), ms);
+        } catch (ConnectException e) {
+            throw new ModelException("can't reach " + host(url) + " (is it running?)");
+        } catch (ModelException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ModelException(host(url) + ": " + e.getMessage());
+        }
+    }
+
+    private static String host(String url) { return URI.create(url).getHost(); }
+
+    private static String errorText(Map<?, ?> m) {
+        Object e = m.get("error");
+        return e instanceof Map<?, ?> em ? String.valueOf(em.get("message")) : String.valueOf(e);
+    }
+
+    /** Ask one request's questions. Same answers whichever model runs. */
+    Map<String, Answer> decide(Config cfg, String state, LinkedHashMap<String, Object> questions) throws ModelException {
+        Map<String, Object> body = new LinkedHashMap<>();
+        Reply r;
+        if (cfg.decisionModel.equals("gemini")) {
+            body.put("model", cfg.geminiDecisionModel);
+            body.put("input", state);
+            body.put("questions", questions);
+            r = post(GEMINI_DECIDE, Json.write(body), key("x-goog-api-key", cfg.geminiKey, "Gemini"));
+        } else {
+            boolean jev = cfg.decisionModel.equals("jev");
+            body.put("model", jev ? "jev-latest" : "laya");
+            body.put("state", state);
+            body.put("questions", Questions.fold(questions));
+            Map<String, String> h = jev ? key("Authorization", "Bearer " + cfg.typesafeKey, "TypeSafe") : Map.of();
+            r = post(jev ? JEV : cfg.layaUrl, Json.write(body), h);
+        }
+        Object answers = r.body().get("answers");
+        if (!(answers instanceof Map<?, ?> am)) throw new ModelException("the model sent no answers");
+        Map<String, Answer> out = new LinkedHashMap<>();
+        for (String name : questions.keySet()) {
+            if (!(am.get(name) instanceof Map<?, ?> a)) throw new ModelException("the model didn't answer: " + name);
+            out.put(name, answer(a));
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Answer answer(Map<?, ?> a) {
+        if (a.get("noul") instanceof Number p) return Answer.noul(p.doubleValue());
+        String choice = String.valueOf(a.get("choice"));
+        Map<String, Double> probs = new LinkedHashMap<>();
+        if (a.get("probabilities") instanceof Map<?, ?> pm)
+            pm.forEach((k, v) -> probs.put(String.valueOf(k), ((Number) v).doubleValue()));
+        else probs.put(choice, 1.0);
+        return Answer.choice(choice, probs);
+    }
+
+    private static Map<String, String> key(String header, String value, String name) {
+        return Map.of(header, value);
+    }
+
+    /** A text model suggests inputs to try on one request. Jev/Laya can't do this (they write no text). */
+    record Payloads(String model, List<Map<String, String>> list) {}
+
+    /** One text call to whichever text model is set: Gemini, or any OpenAI-compatible endpoint (Ollama, MLX, DeepSeek). */
+    private String callText(Config cfg, String prompt) throws ModelException {
+        if (cfg.payloadProvider.equals("openai")) {
+            if (cfg.payloadUrl.isEmpty()) throw new ModelException("set the payload endpoint URL in Settings");
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("model", cfg.payloadModel);
+            body.put("messages", List.of(Map.of("role", "user", "content", prompt)));
+            body.put("temperature", 0.4);
+            body.put("stream", false);
+            Map<String, String> h = cfg.payloadKey.isEmpty() ? Map.of() : Map.of("Authorization", "Bearer " + cfg.payloadKey);
+            Reply r = post(cfg.payloadUrl, Json.write(body), h);
+            try {
+                var choices = (List<?>) r.body().get("choices");
+                var msg = (Map<?, ?>) ((Map<?, ?>) choices.get(0)).get("message");
+                return String.valueOf(msg.get("content"));
+            } catch (RuntimeException e) {
+                throw new ModelException("the endpoint answered in an unexpected shape (is it OpenAI-compatible?)");
+            }
+        }
+        if (cfg.geminiKey.isEmpty())
+            throw new ModelException("set a Gemini API key in Settings, or switch the payload provider to a local model");
+        Map<String, Object> part = Map.of("text", prompt);
+        Map<String, Object> body = Map.of(
+                "contents", List.of(Map.of("role", "user", "parts", List.of(part))),
+                "generationConfig", Map.of("responseMimeType", "application/json", "temperature", 0.4));
+        Reply r = post(String.format(GEMINI_GEN, cfg.payloadModel), Json.write(body), key("x-goog-api-key", cfg.geminiKey, "Gemini"));
+        try {
+            var cands = (List<?>) r.body().get("candidates");
+            var parts = (List<?>) ((Map<?, ?>) ((Map<?, ?>) cands.get(0)).get("content")).get("parts");
+            return String.valueOf(((Map<?, ?>) parts.get(0)).get("text"));
+        } catch (RuntimeException e) {
+            throw new ModelException("the model's answer could not be read");
+        }
+    }
+
+    /** Suggest inputs for one request. One call, then (if refinePrompt is set) a second call that keeps the likely-working ones. */
+    Payloads suggestPayloads(Config cfg, String bug, String params, String requestText, String prompt, String refinePrompt) throws ModelException {
+        List<Map<String, String>> list = parseList(callText(cfg, fill(prompt, params, requestText, bug)));
+        if (refinePrompt != null && !list.isEmpty()) {
+            String rp = fill(refinePrompt, params, requestText, bug).replace("$candidates", Json.write(Map.of("payloads", list)));
+            try {
+                List<Map<String, String>> refined = parseList(callText(cfg, rp));
+                if (!refined.isEmpty()) list = refined;        // keep the first list if the refine pass gives nothing
+            } catch (ModelException ignored) {
+            }
+        }
+        return new Payloads(cfg.payloadModel, list);
+    }
+
+    private static String fill(String prompt, String params, String requestText, String bug) {
+        return prompt.replace("$params", params == null || params.isEmpty() ? "(none)" : params)
+                .replace("$request", requestText == null ? "" : requestText).replace("$bug", bug);
+    }
+
+    /** Pull the JSON payload list out of a text answer, even when it is wrapped in prose or ``` fences. */
+    private static List<Map<String, String>> parseList(String text) throws ModelException {
+        Object data;
+        try {
+            data = Json.parse(unfence(text));
+        } catch (RuntimeException e) {
+            throw new ModelException("the model's answer could not be read");
+        }
+        List<?> items = data instanceof Map<?, ?> dm ? asList(dm.get("payloads"))
+                : data instanceof List<?> l ? l : null;
+        if (items == null) throw new ModelException("the model's answer could not be read");
+        List<Map<String, String>> out = new ArrayList<>();
+        for (Object o : items) {
+            if (out.size() >= 8 || !(o instanceof Map<?, ?> p) || p.get("input") == null) continue;
+            out.add(Map.of("where", cut(p.get("where"), 80), "input", cut(p.get("input"), 300), "why", cut(p.get("why"), 200)));
+        }
+        return out;
+    }
+
+    private static List<?> asList(Object o) { return o instanceof List<?> l ? l : null; }
+
+    /** Narrow a text answer to its JSON object or array, dropping any ``` fences or chat around it. */
+    private static String unfence(String s) {
+        if (s == null) return "";
+        int a = s.indexOf('{'), b = s.indexOf('[');
+        int start = (a < 0) ? b : (b < 0) ? a : Math.min(a, b);
+        if (start < 0) return s.trim();
+        int end = Math.max(s.lastIndexOf('}'), s.lastIndexOf(']'));
+        return end > start ? s.substring(start, end + 1) : s.substring(start);
+    }
+
+    private static String cut(Object o, int n) {
+        String s = o == null ? "" : o.toString();
+        return s.length() > n ? s.substring(0, n) : s;
+    }
+
+    /** Settings "Test connection": one tiny real call, so the user knows the key/endpoint and model work. */
+    String testConnection(Config cfg, boolean payload) {
+        try {
+            if (payload) {
+                suggestPayloads(cfg, "SQL injection", "q",
+                        "{\"method\":\"GET\",\"path\":\"/x\",\"parameters\":[{\"in\":\"query\",\"name\":\"q\",\"value\":\"a\"}]}",
+                        "Suggest at most 1 test input for $bug on this request. Return only JSON {\"payloads\":[{\"where\":\"q\",\"input\":\"...\",\"why\":\"...\"}]}. PARAMS_IN_REQUEST: $params REQUEST: $request",
+                        null);
+                return "OK: " + cfg.payloadModel + " answered.";
+            }
+            LinkedHashMap<String, Object> q = new LinkedHashMap<>();
+            Map<String, Object> ask = new LinkedHashMap<>();
+            ask.put("type", "noul");
+            ask.put("instructions", "Is the sky blue?");
+            ask.put("criteria", Map.of("true_description", "yes", "false_description", "no"));
+            q.put("ok", ask);
+            decide(cfg, "The daytime sky is blue.", q);
+            return "OK: " + cfg.decisionModel + " answered.";
+        } catch (ModelException e) {
+            return "Failed: " + e.getMessage();
+        }
+    }
+}
