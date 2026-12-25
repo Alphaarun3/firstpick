@@ -40,6 +40,7 @@ public final class TriageExtension implements BurpExtension {
         panel = new TriagePanel(cfg, this::rankHistory, this::toRepeater, this::suggestPayloads, this::sendWithPayload);
         SettingsPanel settings = new SettingsPanel(cfg, models, worker::submit);
         panel.onModelChange(settings::setDecisionModel);
+        panel.onFeatureTests(this::featureTests);
         settings.onModelChange(panel::setModel);
 
         api.userInterface().registerSuiteTab("FirstPick", panel);
@@ -132,6 +133,34 @@ public final class TriageExtension implements BurpExtension {
     private HttpRequest requestFor(int id) {
         for (Agent.Msg m : current) if (m.id() == id) return m.req();
         return null;
+    }
+
+    /** One text-model call for a whole feature. Shows the test plan as a checklist; never sends to the target. */
+    private void featureTests(String feature, List<Integer> ids) {
+        List<Agent.Msg> msgs = current.stream().filter(m -> ids.contains(m.id())).toList();
+        if (msgs.isEmpty()) { panel.message("No requests for " + feature + ". Rank proxy history first."); return; }
+        panel.busy("Asking " + cfg.payloadModel + " for " + feature + " test cases...");
+        worker.submit(() -> {
+            try {
+                Agent.FeatureResult r = agent.featureTests(cfg, feature, msgs);
+                StringBuilder b = new StringBuilder("FEATURE TEST CASES \u2014 " + feature + "\n");
+                b.append("From ").append(r.tests().model()).append(", based on ").append(r.requests())
+                        .append(" requests. AI-generated: review each one, run only on labs or targets you may test.\n\n");
+                b.append(Agent.featureText(r.tests()));
+                b.append("\nSelect a request in the table and Send to Repeater to work through a test case. FirstPick never sends for you.");
+                if (r.savedTo() != null) b.append("\n\nSaved to ").append(r.savedTo());
+                String text = b.toString();
+                SwingUtilities.invokeLater(() -> {
+                    panel.showPayloads(text);
+                    panel.message(r.tests().tests().size() + " test cases for " + feature + " from " + r.tests().model() + ".");
+                });
+            } catch (Models.ModelException e) {
+                SwingUtilities.invokeLater(() -> panel.message(feature + ": " + e.getMessage()));
+            } catch (RuntimeException e) {
+                api.logging().logToError("FirstPick feature tests: " + e);
+                SwingUtilities.invokeLater(() -> panel.message(feature + ": " + e.getMessage()));
+            }
+        });
     }
 
     private void suggestPayloads(int id, String bug) {

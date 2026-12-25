@@ -27,7 +27,22 @@ final class Models {
     private record Reply(Map<?, ?> body, int status, long ms) {}
 
     private Reply post(String url, String json, Map<String, String> headers) throws ModelException {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(60))
+        return post(url, json, headers, 60);
+    }
+
+    /** Laya: allow 3 minutes (CPU, ~1 s a question) and retry once when it says it is busy (503). */
+    private Reply postLaya(String url, String json, Map<String, String> headers) throws ModelException {
+        try {
+            return post(url, json, headers, 180);
+        } catch (ModelException e) {
+            if (!e.getMessage().startsWith("HTTP 503")) throw e;
+            try { Thread.sleep(3000); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw e; }
+            return post(url, json, headers, 180);
+        }
+    }
+
+    private Reply post(String url, String json, Map<String, String> headers, int seconds) throws ModelException {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(seconds))
                 .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json));
         headers.forEach(b::header);
         long t0 = System.currentTimeMillis();
@@ -38,6 +53,8 @@ final class Models {
             if (!(parsed instanceof Map<?, ?> m)) throw new ModelException("unexpected answer from " + host(url));
             if (res.statusCode() == 400 && res.body().toLowerCase().contains("blocked"))
                 throw new ModelException("the model's filter refused this request", true);
+            if (res.statusCode() == 401 || res.statusCode() == 403)
+                throw new ModelException("HTTP " + res.statusCode() + " from " + host(url) + ": check the API key in FirstPick settings");
             if (res.statusCode() == 429) throw new ModelException("rate limit reached: wait a minute, or rank fewer requests");
             if (res.statusCode() != 200) throw new ModelException("HTTP " + res.statusCode() + " from " + host(url) + ": " + errorText(m));
             return new Reply(m, res.statusCode(), ms);
@@ -71,8 +88,9 @@ final class Models {
             body.put("model", jev ? "jev-latest" : "laya");
             body.put("state", state);
             body.put("questions", Questions.fold(questions));
-            Map<String, String> h = jev ? key("Authorization", "Bearer " + cfg.typesafeKey, "TypeSafe") : Map.of();
-            r = post(jev ? JEV : cfg.layaUrl, Json.write(body), h);
+            Map<String, String> h = jev ? key("Authorization", "Bearer " + cfg.typesafeKey, "TypeSafe")
+                    : cfg.layaKey.isEmpty() ? Map.of() : Map.of("Authorization", "Bearer " + cfg.layaKey);
+            r = jev ? post(JEV, Json.write(body), h) : postLaya(cfg.layaUrl, Json.write(body), h);
         }
         Object answers = r.body().get("answers");
         if (!(answers instanceof Map<?, ?> am)) throw new ModelException("the model sent no answers");
@@ -149,6 +167,45 @@ final class Models {
             }
         }
         return new Payloads(cfg.payloadModel, list);
+    }
+
+    /** Business-logic test cases for one feature: one call to the same text model as payloads (e.g. DeepSeek). */
+    record FeatureTests(String model, String flow, List<Map<String, Object>> tests) {}
+
+    FeatureTests featureTests(Config cfg, String feature, String requestsText) throws ModelException {
+        String prompt = cfg.featurePrompt.replace("$feature", feature).replace("$requests", requestsText);
+        Object data;
+        try {
+            data = Json.parse(unfence(callText(cfg, prompt)));
+        } catch (RuntimeException e) {
+            throw new ModelException("the model's answer could not be read");
+        }
+        if (!(data instanceof Map<?, ?> m) || !(m.get("tests") instanceof List<?> items))
+            throw new ModelException("the model's answer had no test cases");
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Object o : items) {
+            if (out.size() >= 10 || !(o instanceof Map<?, ?> t) || t.get("title") == null) continue;
+            Map<String, Object> x = new LinkedHashMap<>();
+            x.put("title", cut(t.get("title"), 120));
+            x.put("idea", cut(t.get("idea"), 400));
+            x.put("steps", strings(t.get("steps"), 8, 300));
+            x.put("expect", cut(t.get("expect"), 300));
+            x.put("uses", strings(t.get("uses"), 6, 120));
+            String risk = cut(t.get("risk"), 10).toLowerCase(Locale.ROOT);
+            x.put("risk", risk.equals("high") || risk.equals("low") ? risk : "medium");
+            out.add(x);
+        }
+        return new FeatureTests(cfg.payloadModel, cut(m.get("flow"), 1200), out);
+    }
+
+    private static List<String> strings(Object o, int max, int len) {
+        List<String> out = new ArrayList<>();
+        if (o instanceof List<?> l) {
+            for (Object x : l) if (x != null && out.size() < max) out.add(cut(x, len));
+        } else if (o != null) {
+            out.add(cut(o, len));
+        }
+        return out;
     }
 
     private static String fill(String prompt, String params, String requestText, String bug) {

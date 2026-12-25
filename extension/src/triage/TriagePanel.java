@@ -9,15 +9,20 @@ import java.util.function.*;
 
 /** The FirstPick tab: pick the model, rank the proxy history, read why, filter by bug type, send one to Repeater. */
 final class TriagePanel extends JPanel {
-    private static final String[] COLUMNS = {"Priority", "Score", "Test for", "Method", "Host", "Path", "Same", "Why"};
+    private static final String[] COLUMNS = {"Priority", "Feature", "Score", "Test for", "Method", "Host", "Path", "Same", "Why"};
     private static final String ALL = "All bug types";
+    private static final String ALL_FEATURES = "All features";
 
     final JComboBox<String> model = new JComboBox<>(Models.DECISION.toArray(new String[0]));
     final JCheckBox inScope = new JCheckBox("In-scope only", true);
     final JButton rank = new JButton("Rank proxy history");
     final JComboBox<String> filter = new JComboBox<>(new String[]{ALL});
+    final JComboBox<String> featureFilter = new JComboBox<>(new String[]{ALL_FEATURES});
+    final JCheckBox groupByFeature = new JCheckBox("Group by feature", true);
     private final JButton toRepeater = new JButton("Send to Repeater");
     private final JButton suggest = new JButton("Suggest payloads");
+    private final JButton featureTests = new JButton("Suggest test cases for feature");
+    private BiConsumer<String, List<Integer>> onFeatureTests = (f, ids) -> {};
     private final JComboBox<String> payloadPick = new JComboBox<>();
     private final JButton sendWithPayload = new JButton("Send to Repeater with payload");
     private final JLabel status = new JLabel("Set your target scope, browse the site, then rank.");
@@ -43,12 +48,13 @@ final class TriagePanel extends JPanel {
             Score.Test t = picked(x);
             return switch (c) {
                 case 0 -> (t == null ? x.bucket : t.bucket()).toUpperCase(Locale.ROOT);
-                case 1 -> t != null ? String.format("%.2f", t.score()) : x.tests.isEmpty() ? "-" : String.format("%.2f", x.tests.get(0).score());
-                case 2 -> String.join(", ", x.tests.stream().map(Score.Test::name).toList());
-                case 3 -> x.method;
-                case 4 -> x.host;
-                case 5 -> x.path;
-                case 6 -> x.same == 0 ? "" : "+" + x.same;
+                case 1 -> x.feature;
+                case 2 -> t != null ? String.format("%.2f", t.score()) : x.tests.isEmpty() ? "-" : String.format("%.2f", x.tests.get(0).score());
+                case 3 -> String.join(", ", x.tests.stream().map(Score.Test::name).toList());
+                case 4 -> x.method;
+                case 5 -> x.host;
+                case 6 -> x.path;
+                case 7 -> x.same == 0 ? "" : "+" + x.same;
                 default -> t == null ? x.reason : t.why();
             };
         }
@@ -63,10 +69,12 @@ final class TriagePanel extends JPanel {
 
         JPanel top = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
         for (Component comp : new Component[]{new JLabel("Model:"), model, inScope, rank,
-                new JLabel("Show:"), filter, toRepeater, suggest}) top.add(comp);
+                new JLabel("Show:"), filter, new JLabel("Feature:"), featureFilter, groupByFeature,
+                toRepeater, suggest}) top.add(comp);
         JPanel payloadBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
         payloadPick.setPrototypeDisplayValue("[parameter]  a reasonably long example payload here");
-        for (Component comp : new Component[]{new JLabel("Payload:"), payloadPick, sendWithPayload}) payloadBar.add(comp);
+        for (Component comp : new Component[]{new JLabel("Payload:"), payloadPick, sendWithPayload,
+                new JLabel("   "), featureTests}) payloadBar.add(comp);
         JPanel bars = new JPanel(new GridLayout(0, 1, 0, 2));
         bars.add(top);
         bars.add(payloadBar);
@@ -79,7 +87,7 @@ final class TriagePanel extends JPanel {
 
         table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         table.setRowHeight(table.getRowHeight() + 6);
-        int[] widths = {110, 45, 320, 60, 150, 250, 40, 380};
+        int[] widths = {110, 150, 45, 300, 60, 150, 250, 40, 360};
         for (int i = 0; i < widths.length; i++) table.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
         table.getColumnModel().getColumn(0).setCellRenderer(new PriorityCell());
         detail.setEditable(false);
@@ -94,6 +102,15 @@ final class TriagePanel extends JPanel {
         suggest.setEnabled(false);
         payloadPick.setEnabled(false);
         sendWithPayload.setEnabled(false);
+        featureTests.setEnabled(false);
+        featureTests.setToolTipText("One text-model call (the payload model, e.g. DeepSeek) describes the chosen feature "
+                + "and suggests logic test cases for it. Pick a feature in the Feature menu, or select one of its rows.");
+        featureTests.addActionListener(e -> {
+            String f = chosenFeature();
+            if (f == null) { status.setText("Pick a feature in the Feature menu, or select a row, first."); return; }
+            List<Integer> ids = all.stream().filter(r -> f.equals(r.feature)).map(r -> r.id).toList();
+            onFeatureTests.accept(f, ids);
+        });
         suggest.setToolTipText("A text model suggests inputs to try. Labs and authorised targets only.");
         sendWithPayload.setToolTipText("Opens Repeater with this payload already in the parameter. It never sends for you.");
         sendWithPayload.addActionListener(e -> {
@@ -122,10 +139,23 @@ final class TriagePanel extends JPanel {
         });
         model.addActionListener(e -> { if (!muting) { showPrivacy(); onModel.accept((String) model.getSelectedItem()); } });
         filter.addActionListener(e -> applyFilter());
+        featureFilter.addActionListener(e -> applyFilter());
+        groupByFeature.addActionListener(e -> applyFilter());
+        featureFilter.setToolTipText("Endpoints grouped by app feature: code rules on the path first, then the model for unclear ones.");
         showPrivacy();
     }
 
     void onModelChange(Consumer<String> listener) { onModel = listener; }
+
+    void onFeatureTests(BiConsumer<String, List<Integer>> listener) { onFeatureTests = listener; }
+
+    /** The feature picked in the Feature menu, else the selected row's feature. */
+    private String chosenFeature() {
+        String f = featureName(String.valueOf(featureFilter.getSelectedItem()));
+        if (f != null) return f;
+        int r = table.getSelectedRow();
+        return r >= 0 ? rows.get(r).feature : null;
+    }
 
     void setModel(String m) { muting = true; model.setSelectedItem(m); muting = false; showPrivacy(); }
 
@@ -141,15 +171,39 @@ final class TriagePanel extends JPanel {
 
     private void applyFilter() {
         rows.clear();
-        if (ALL.equals(filter.getSelectedItem())) rows.addAll(all);
-        else all.stream().filter(r -> picked(r) != null)
-                .sorted(Comparator.comparingDouble((Agent.Row r) -> picked(r).score()).reversed()).forEach(rows::add);
+        String feature = featureName(String.valueOf(featureFilter.getSelectedItem()));
+        List<Agent.Row> kept = new ArrayList<>();
+        for (Agent.Row r : all)
+            if ((feature == null || feature.equals(r.feature)) && (ALL.equals(filter.getSelectedItem()) || picked(r) != null))
+                kept.add(r);
+        if (!ALL.equals(filter.getSelectedItem()))
+            kept.sort(Comparator.comparingDouble((Agent.Row r) -> picked(r).score()).reversed());
+        if (groupByFeature.isSelected())   // stable sort: keeps the priority order inside each feature
+            kept.sort(Comparator.comparingInt(r -> featureOrder(r.feature)));
+        rows.addAll(kept);
         data.fireTableDataChanged();
     }
 
-    void busy(String text) { rank.setEnabled(false); suggest.setEnabled(false); status.setText(text); }
+    private static int featureOrder(String f) {
+        int i = new ArrayList<>(Features.ALL.keySet()).indexOf(f);
+        return i < 0 ? Integer.MAX_VALUE : i;
+    }
 
-    void message(String text) { rank.setEnabled(true); suggest.setEnabled(table.getSelectedRow() >= 0); status.setText(text); }
+    /** "Add funds (4)" -> "Add funds"; "All features" -> null. */
+    private static String featureName(String item) {
+        if (ALL_FEATURES.equals(item)) return null;
+        int i = item.lastIndexOf(" (");
+        return i > 0 ? item.substring(0, i) : item;
+    }
+
+    void busy(String text) { rank.setEnabled(false); suggest.setEnabled(false); featureTests.setEnabled(false); status.setText(text); }
+
+    void message(String text) {
+        rank.setEnabled(true);
+        suggest.setEnabled(table.getSelectedRow() >= 0);
+        featureTests.setEnabled(!all.isEmpty());
+        status.setText(text);
+    }
 
     void showPayloads(String text) { detail.setText(text); detail.setCaretPosition(0); }
 
@@ -179,9 +233,16 @@ final class TriagePanel extends JPanel {
         choices.addElement(ALL);
         names.forEach(choices::addElement);
         filter.setModel(choices);
+        Map<String, Long> counts = new TreeMap<>(Comparator.comparingInt(TriagePanel::featureOrder).thenComparing(x -> x));
+        all.forEach(r -> counts.merge(r.feature, 1L, Long::sum));
+        DefaultComboBoxModel<String> features = new DefaultComboBoxModel<>();
+        features.addElement(ALL_FEATURES);
+        counts.forEach((f, n) -> features.addElement(f + " (" + n + ")"));
+        featureFilter.setModel(features);
         applyFilter();
         long now = all.stream().filter(r -> r.bucket.equals("test now")).count();
-        message(all.size() + " requests, test now: " + now + ". A high score is a reason to test, not a bug.");
+        message(all.size() + " requests in " + counts.size() + " features, test now: " + now
+                + ". A high score is a reason to test, not a bug.");
     }
 
     private static final class PriorityCell extends DefaultTableCellRenderer {

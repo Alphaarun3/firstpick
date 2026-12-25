@@ -2,7 +2,7 @@
 
     jev      hosted by TypeSafe        TYPESAFE_API_KEY
     gemini   hosted by Google          GEMINI_API_KEY, model in GEMINI_DECISION_MODEL
-    laya     open source, your machine `laya-serve` speaks Jev's API, so only the address changes (LAYA_URL)
+    laya     open source, your machine `laya-serve` speaks Jev's API: LAYA_URL, and LAYA_API_KEY if the server has one
 """
 from __future__ import annotations
 
@@ -84,8 +84,12 @@ def decide(name: str, state: dict, questions: dict, post=_post) -> dict:
         if name == "jev":
             url, headers, model = JEV_URL, {"Authorization": f"Bearer {_key('TYPESAFE_API_KEY')}"}, "jev-latest"
         else:
-            url, headers, model = os.environ.get("LAYA_URL", "http://127.0.0.1:8900/v1/systemone"), {}, "laya"
-        raw, ms = post(url, {"model": model, "state": text, "questions": _flat(questions)}, headers)
+            url, model = os.environ.get("LAYA_URL", "http://127.0.0.1:8900/v1/systemone"), "laya"
+            laya_key = os.environ.get("LAYA_API_KEY", "")  # only if laya-serve was started with one
+            headers = {"Authorization": f"Bearer {laya_key}"} if laya_key else {}
+        body = {"model": model, "state": text, "questions": _flat(questions)}
+        # Laya on a CPU takes ~1 s a question, so a full request can need well over a minute.
+        raw, ms = post(url, body, headers, timeout=180) if name == "laya" else post(url, body, headers)
         model = raw.get("model", model)
         tokens = raw.get("usage", {}).get("input_tokens", 0)
     else:

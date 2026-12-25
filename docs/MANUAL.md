@@ -15,7 +15,8 @@ order page (IDOR). Open `triage/questions.py` next to it: those small questions 
 3. Two tabs appear: **FirstPick** and **FirstPick settings**.
 
 ## 3. Set your model (FirstPick settings tab)
-1. **Decision model:** jev (needs a TypeSafe key), gemini (needs a Gemini key), or laya (self-hosted).
+1. **Decision model:** jev (needs a TypeSafe key), gemini (needs a Gemini key), or laya (self-hosted: run `bash laya/start.sh`, paste the key from
+   `~/.config/firstpick/laya.env` into **Laya API key**).
 2. Paste the API key, click **Test connection** (expect "OK: ... answered"), then **Save settings**.
 3. **Payload provider** (for Suggest payloads) and **Results folder** are here too. The provider can be `gemini`
    (hosted) or `openai` — any OpenAI-compatible endpoint: a local **MLX** or **Ollama** model on your machine (URL +

@@ -25,17 +25,50 @@ Needs Burp Suite (Community or Professional) and, to build, a JDK 17+.
 In Burp: **Extensions > Installed > Add > Java >** choose `firstpick.jar`. Two tabs appear: **FirstPick** and **FirstPick settings**.
 
 ## Set up (in the FirstPick settings tab)
-1. **Decision model:** `jev` (TypeSafe, hosted), `gemini` (Google, hosted), or `laya` (self-hosted, no key).
-2. Paste the API key for your model. Keys are stored by Burp on this machine.
+1. **Decision model:** `jev` (TypeSafe, hosted), `gemini` (Google, hosted), or `laya` (self-hosted, on your machine).
+2. Paste the API key for your model. For `laya`, that's the key `laya/start.sh` made (see below), or blank if your
+   laya-serve has no `LAYA_API_KEY`. Keys are stored by Burp on this machine.
 3. Click **Test connection**. You should see "OK: ... answered."
 4. **Save settings.** Keys you save are stored in plain text in Burp's user config
-   (`~/.BurpSuite/UserConfig*.json`) on this machine — the same place Burp keeps its own settings.
+   (Java preferences under `~/.java/.userPrefs/burp/extensions/`) on this machine. Removing the extension from Burp
+   can clear them, so keep your own copy of each key.
+
+## Run Laya locally (optional, no GPU)
+Laya is an open-weights decision model that speaks Jev's API, so nothing leaves your machine. It runs on CPU
+(it preloads its checkpoints: about 3.5 GB RAM). With Docker installed:
+
+    bash laya/start.sh          # builds the image once, starts it on http://127.0.0.1:8900/v1/systemone
+
+The first start downloads the weights. The server listens on localhost only and needs a random API key, kept in
+`~/.config/firstpick/laya.env`: paste it into **Laya API key** in FirstPick settings, keep **Laya server URL** as is,
+pick `laya`, then **Test decision model**. Stop it with `docker stop firstpick-laya`.
+
+On a laptop CPU one request takes Laya about 10–20 s (around 1 s per question), so FirstPick sends it two at a time
+and waits up to 3 minutes each: ranking 50 different endpoints takes several minutes. Jev or Gemini are much faster.
 
 ## Use (in the FirstPick tab)
 1. Set your target scope in Burp and browse the site through Burp.
 2. **Rank proxy history.** Each request shows what to test for, best first. The **Show** menu filters by bug type.
 3. Click a row to read WHAT TO TEST HERE, the model's answers, and exactly what it was shown (secrets removed).
 4. **Send to Repeater**, then test by hand with your own steps. Right-click any requests and "Rank selected with FirstPick" also works.
+
+### Feature groups
+Each row also gets a **Feature**: Dashboard, Login & signup, Change password, Profile & account, Add funds,
+Transfer & payments, Transactions & orders, Cart, Products & search, Messages & reviews, Files & uploads, Admin, or
+Other. Pick one in the **Feature** menu to work through that feature, or keep **Group by feature** on to see the list
+feature by feature (best first inside each). Code rules on the path and parameter names decide first; only an endpoint
+they can't place gets one more question in the model call it already makes, and a model that is less than half sure
+leaves it in Other. The words for each feature are in `triage/features.json`, used by both the extension and the
+Python package: edit them to fit an app, then rebuild. FirstPick doesn't crawl: it groups what is in proxy history.
+
+### Feature test cases (business logic)
+Injection bugs are what the ranking finds; logic bugs live in how a feature's steps fit together. Pick a feature in the
+**Feature** menu (or select one of its rows) and click **Suggest test cases for feature**. One call to the **payload
+model** (DeepSeek, Gemini or a local model) gets that feature's requests in the order you sent them, one per endpoint,
+secrets removed (raw only with **Send full request** on, for a local model). It describes how the feature works and
+returns up to 10 test cases, each with steps, what a secure app should do, the requests it uses and a risk level. They
+show as a checklist and are saved to the results folder. Edit the wording in **Settings → Feature test-case prompt**.
+AI-generated: review each one; FirstPick never sends anything.
 
 The score is a priority, not the chance of a bug. "Skip" means low priority, not safe. If the model can't answer, the
 row says **check by hand**, never skip.

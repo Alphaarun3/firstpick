@@ -1,0 +1,299 @@
+{
+ "_note": "Feature groups for FirstPick. First match wins (specific ones first). Words are matched whole, after splitting paths and names on / _ - . and camelCase; a trailing s is allowed. Used by the extension (Features.java) and the Python package (triage/features.py).",
+ "other": "Other",
+ "static": "Static files",
+ "rules": [
+  {
+   "feature": "Change password",
+   "covers": "changing or resetting a password",
+   "path": [
+    "change password",
+    "reset password",
+    "forgot password",
+    "password",
+    "passwd",
+    "pwd",
+    "change pass",
+    "reset"
+   ],
+   "params": [
+    "new password",
+    "current password",
+    "old password",
+    "password confirm",
+    "confirm password",
+    "repeat password",
+    "new pass"
+   ]
+  },
+  {
+   "feature": "Login & signup",
+   "covers": "logging in or out, registering, tokens, 2FA, OAuth",
+   "path": [
+    "login",
+    "log in",
+    "signin",
+    "sign in",
+    "logout",
+    "log out",
+    "signout",
+    "sign out",
+    "register",
+    "signup",
+    "sign up",
+    "auth",
+    "oauth",
+    "sso",
+    "token",
+    "session",
+    "2fa",
+    "mfa",
+    "otp",
+    "verify",
+    "whoami"
+   ],
+   "params": [
+    "username",
+    "password",
+    "otp",
+    "totp"
+   ]
+  },
+  {
+   "feature": "Add funds",
+   "covers": "topping up a balance or wallet, adding a card or payment method",
+   "path": [
+    "add funds",
+    "funds",
+    "deposit",
+    "top up",
+    "topup",
+    "recharge",
+    "wallet",
+    "balance",
+    "add money",
+    "load money",
+    "card",
+    "cards",
+    "payment method",
+    "payment methods"
+   ],
+   "params": [
+    "card number",
+    "cvv",
+    "cvc",
+    "expiry"
+   ]
+  },
+  {
+   "feature": "Transfer & payments",
+   "covers": "sending money, paying, checking out",
+   "path": [
+    "transfer",
+    "transfers",
+    "send money",
+    "pay",
+    "payment",
+    "payments",
+    "payout",
+    "withdraw",
+    "withdrawal",
+    "checkout",
+    "purchase",
+    "buy",
+    "invoice",
+    "billing",
+    "refund"
+   ],
+   "params": [
+    "to account",
+    "recipient",
+    "beneficiary",
+    "iban"
+   ]
+  },
+  {
+   "feature": "Transactions & orders",
+   "covers": "history of transactions, orders, statements",
+   "path": [
+    "transaction",
+    "transactions",
+    "txn",
+    "history",
+    "statement",
+    "statements",
+    "order",
+    "orders",
+    "receipt",
+    "receipts",
+    "track order",
+    "activity"
+   ],
+   "params": [
+    "transaction id",
+    "order id"
+   ]
+  },
+  {
+   "feature": "Cart",
+   "covers": "basket and cart items, coupons",
+   "path": [
+    "cart",
+    "basket",
+    "basket items",
+    "coupon",
+    "coupons",
+    "voucher",
+    "promo"
+   ],
+   "params": [
+    "coupon",
+    "quantity"
+   ]
+  },
+  {
+   "feature": "Admin",
+   "covers": "admin panel, user management, roles",
+   "path": [
+    "admin",
+    "administration",
+    "manage",
+    "management",
+    "staff",
+    "roles",
+    "role",
+    "users",
+    "internal",
+    "console",
+    "actuator",
+    "debug"
+   ],
+   "params": []
+  },
+  {
+   "feature": "Profile & account",
+   "covers": "viewing or editing your own profile and account",
+   "path": [
+    "profile",
+    "account",
+    "accounts",
+    "me",
+    "my account",
+    "user",
+    "settings",
+    "preferences",
+    "address",
+    "addresses",
+    "avatar",
+    "photo",
+    "privacy",
+    "delete account",
+    "data export"
+   ],
+   "params": [
+    "email",
+    "phone",
+    "first name",
+    "last name",
+    "address"
+   ]
+  },
+  {
+   "feature": "Dashboard",
+   "covers": "home, overview and dashboard pages",
+   "path": [
+    "dashboard",
+    "home",
+    "overview",
+    "summary",
+    "index",
+    "main",
+    "portal",
+    "welcome"
+   ],
+   "params": []
+  },
+  {
+   "feature": "Messages & reviews",
+   "covers": "chat, comments, reviews, feedback, support tickets, notifications",
+   "path": [
+    "message",
+    "messages",
+    "chat",
+    "comment",
+    "comments",
+    "review",
+    "reviews",
+    "feedback",
+    "complaint",
+    "complaints",
+    "ticket",
+    "tickets",
+    "support",
+    "contact",
+    "notification",
+    "notifications",
+    "inbox"
+   ],
+   "params": [
+    "comment",
+    "message",
+    "rating",
+    "review"
+   ]
+  },
+  {
+   "feature": "Files & uploads",
+   "covers": "uploading, downloading or viewing files",
+   "path": [
+    "upload",
+    "uploads",
+    "file",
+    "files",
+    "download",
+    "downloads",
+    "document",
+    "documents",
+    "attachment",
+    "attachments",
+    "image",
+    "images",
+    "export",
+    "import",
+    "ftp"
+   ],
+   "params": [
+    "file",
+    "filename",
+    "path"
+   ]
+  },
+  {
+   "feature": "Products & search",
+   "covers": "catalog, product pages, search",
+   "path": [
+    "product",
+    "products",
+    "catalog",
+    "catalogue",
+    "item",
+    "items",
+    "search",
+    "category",
+    "categories",
+    "shop",
+    "store",
+    "inventory",
+    "quantity"
+   ],
+   "params": [
+    "q",
+    "query",
+    "search",
+    "keyword",
+    "category",
+    "sort"
+   ]
+  }
+ ]
+}

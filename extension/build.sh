@@ -12,5 +12,7 @@ rm -rf build/classes && mkdir -p build/classes
 javac --release 17 -Xlint:all,-serial -cp lib/montoya-api.jar -d build/classes src/triage/*.java
 cp ../triage/payload_prompt.txt build/classes/payload_prompt.txt
 cp ../triage/refine_prompt.txt build/classes/refine_prompt.txt
+cp ../triage/features.json build/classes/features.json
+cp ../triage/feature_prompt.txt build/classes/feature_prompt.txt
 jar cf build/firstpick.jar -C build/classes .
 echo "Built: $(pwd)/build/firstpick.jar"

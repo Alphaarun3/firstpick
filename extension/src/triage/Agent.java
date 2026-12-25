@@ -20,6 +20,7 @@ final class Agent {
     static final class Row {
         int id;
         String bucket = "skip", method = "", host = "", path = "", reason = "", detail = "";
+        String feature = Features.OTHER, featureBy = "rules";
         double score = 0;
         List<Score.Test> tests = List.of();
         int same = 0;
@@ -66,15 +67,19 @@ final class Agent {
         List<Analyze.Id> ids = Analyze.ids(r);
         String rule = codeRule(r, ids);
         List<Score.Test> code = codeTests(r);
+        String byRules = Features.byRules(row.path, r.params().stream().map(Analyze.Param::name).toList());
+        if (byRules != null) row.feature = byRules;
+        if ("static file".equals(rule)) row.feature = Features.STATIC;
         if (rule != null) {
             row.reason = rule;
             row.tests = Score.tests(Map.of(), List.of(), code, true);
-            row.detail = "Decided by a code rule. Nothing was sent to a model.\n  " + rule;
+            row.detail = "FEATURE: " + row.feature + "  (decided by rules)\n\nDecided by a code rule. Nothing was sent to a model.\n  " + rule;
             top(row);
             return row;
         }
         boolean hasInputs = !Analyze.inputs(r).isEmpty();
         LinkedHashMap<String, Object> questions = Questions.forRequest(!ids.isEmpty(), hasInputs);
+        if (byRules == null) questions.put("feature", Features.question());   // same call, one more answer
         Map<String, Object> view = Analyze.modelView(r, ids, 1500);
         Map<String, Answer> answers;
         try {
@@ -86,13 +91,17 @@ final class Agent {
             row.detail = "No model answer: " + e.getMessage();
             return row;
         }
+        if (byRules == null && answers.get("feature") != null) {
+            row.feature = Features.fromAnswer(answers.get("feature"));
+            row.featureBy = "model";
+        }
         List<String> kinds = ids.stream().map(Analyze.Id::kind).toList();
         boolean hasText = Analyze.inputs(r).stream().anyMatch(p -> {
             String k = Analyze.idKind(p.value());
             return !"number".equals(k) && !"random".equals(k);
         });
         row.tests = Score.tests(answers, kinds, code, hasText);
-        row.detail = detail(row.tests, answers, view);
+        row.detail = "FEATURE: " + row.feature + "  (decided by " + row.featureBy + ")\n\n" + detail(row.tests, answers, view);
         top(row);
         return row;
     }
@@ -133,7 +142,8 @@ final class Agent {
         int total = first.size();
         java.util.concurrent.atomic.AtomicInteger done = new java.util.concurrent.atomic.AtomicInteger();
         List<Msg> todo = new ArrayList<>(first.values());
-        ExecutorService pool = Executors.newFixedThreadPool(8);
+        // A self-hosted Laya on a CPU answers one or two requests at a time; more just queue and time out.
+        ExecutorService pool = Executors.newFixedThreadPool("laya".equals(cfg.decisionModel) ? 2 : 8);
         List<Row> rows;
         try {
             rows = pool.invokeAll(todo.stream().<Callable<Row>>map(m -> () -> {
@@ -176,6 +186,70 @@ final class Agent {
         Models.Payloads p = models.suggestPayloads(cfg, bug, params, requestText, cfg.payloadPrompt, refine);
         String saved = save(cfg, bug, r, view, p, cfg.payloadSendRaw);
         return new Suggestion(p.model(), p.list(), saved);
+    }
+
+    // ---- feature test cases ----
+    record FeatureResult(String feature, int requests, Models.FeatureTests tests, String savedTo) {}
+
+    /** One text-model call for a whole feature: its requests in the order sent (one per endpoint, secrets removed,
+     *  or raw for a local model when "Send full request" is on), then a saved test plan. Never sends to the target. */
+    FeatureResult featureTests(Config cfg, String feature, List<Msg> msgs) throws Models.ModelException {
+        List<Msg> ordered = new ArrayList<>(msgs);
+        ordered.sort(Comparator.comparingInt(Msg::id));
+        Map<String, Msg> unique = new LinkedHashMap<>();
+        for (Msg m : ordered) unique.putIfAbsent(template(m), m);
+        StringBuilder b = new StringBuilder();
+        int n = 0;
+        for (Msg m : unique.values()) {
+            if (n >= 25 || b.length() > 24000) break;
+            String one;
+            if (cfg.payloadSendRaw) {
+                one = trim(rawContext(m), 1500);
+            } else {
+                Analyze.Req r = Analyze.read(m.req(), m.resp());
+                one = Json.write(Analyze.modelView(r, Analyze.ids(r), 400));
+            }
+            b.append(++n).append(". ").append(one).append("\n");
+        }
+        if (n == 0) throw new Models.ModelException("no requests in this feature");
+        Models.FeatureTests t = models.featureTests(cfg, feature, b.toString());
+        return new FeatureResult(feature, n, t, saveFeature(cfg, feature, unique.values().iterator().next().host(), t, b.toString()));
+    }
+
+    private String saveFeature(Config cfg, String feature, String host, Models.FeatureTests t, String sent) {
+        try {
+            File dir = new File(cfg.resultsDir);
+            if (!dir.exists() && !dir.mkdirs()) return null;
+            String stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+            File f = new File(dir, "feature-" + slug(host) + "-" + slug(feature) + "-" + stamp + ".txt");
+            StringBuilder b = new StringBuilder("# FirstPick feature test cases\n");
+            b.append("# ").append(LocalDateTime.now()).append("  host ").append(host).append("  feature ").append(feature)
+                    .append("  model ").append(t.model()).append('\n');
+            b.append("# AI-generated. Review each one. Run only on a lab or a target you have written permission to test.\n\n");
+            b.append(featureText(t)).append("\n# exactly what was sent to the model:\n").append(sent);
+            Files.write(f.toPath(), b.toString().getBytes(StandardCharsets.UTF_8));
+            return f.getAbsolutePath();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** The test plan as a checklist, for the detail pane and the saved file. */
+    @SuppressWarnings("unchecked")
+    static String featureText(Models.FeatureTests t) {
+        StringBuilder b = new StringBuilder("HOW IT WORKS\n  ").append(t.flow()).append("\n\nTEST CASES\n");
+        if (t.tests().isEmpty()) b.append("  None came back. Try again, or rank more of this feature first.\n");
+        int i = 0;
+        for (Map<String, Object> x : t.tests()) {
+            b.append(String.format("%n[ ] %d. %s   (%s)%n", ++i, x.get("title"), String.valueOf(x.get("risk")).toUpperCase(Locale.ROOT)));
+            b.append("    Idea: ").append(x.get("idea")).append('\n');
+            int s = 0;
+            for (String step : (List<String>) x.get("steps")) b.append("    ").append(++s).append(") ").append(step).append('\n');
+            b.append("    Secure app: ").append(x.get("expect")).append('\n');
+            List<String> uses = (List<String>) x.get("uses");
+            if (!uses.isEmpty()) b.append("    Uses: ").append(String.join(", ", uses)).append('\n');
+        }
+        return b.toString();
     }
 
     /** The full request and response as text, for a LOCAL model only (the user's own machine). This is NOT redacted. */

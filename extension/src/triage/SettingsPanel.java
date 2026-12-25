@@ -19,6 +19,7 @@ final class SettingsPanel extends JPanel {
     private final JPasswordField geminiKey = new JPasswordField();
     private final JTextField geminiModel = new JTextField();
     private final JTextField layaUrl = new JTextField();
+    private final JPasswordField layaKey = new JPasswordField();
 
     private final JComboBox<String> provider = new JComboBox<>(new String[]{"gemini", "openai"});
     private final JTextField payloadModel = new JTextField();
@@ -28,6 +29,7 @@ final class SettingsPanel extends JPanel {
     private final JCheckBox refine = new JCheckBox("Refine in a second call (slower, better payloads)");
     private final JTextArea prompt = new JTextArea(8, 40);
     private final JTextArea refinePrompt = new JTextArea(6, 40);
+    private final JTextArea featurePrompt = new JTextArea(8, 40);
 
     private final JTextField resultsDir = new JTextField();
     private final JLabel decisionResult = new JLabel(" ");
@@ -48,6 +50,7 @@ final class SettingsPanel extends JPanel {
         geminiKey.setText(cfg.geminiKey);
         geminiModel.setText(cfg.geminiDecisionModel);
         layaUrl.setText(cfg.layaUrl);
+        layaKey.setText(cfg.layaKey);
         provider.setSelectedItem(cfg.payloadProvider);
         payloadModel.setText(cfg.payloadModel);
         payloadUrl.setText(cfg.payloadUrl);
@@ -58,6 +61,9 @@ final class SettingsPanel extends JPanel {
         prompt.setLineWrap(true);
         prompt.setWrapStyleWord(true);
         refinePrompt.setText(cfg.refinePrompt);
+        featurePrompt.setText(cfg.featurePrompt);
+        featurePrompt.setLineWrap(true);
+        featurePrompt.setWrapStyleWord(true);
         refinePrompt.setLineWrap(true);
         refinePrompt.setWrapStyleWord(true);
         resultsDir.setText(cfg.resultsDir);
@@ -72,7 +78,11 @@ final class SettingsPanel extends JPanel {
         field("Gemini API key", geminiKey);
         field("Gemini decision model", geminiModel);
         field("Laya server URL", layaUrl);
-        hint("Keys you save are stored in plain text in Burp\u2019s config (~/.BurpSuite/UserConfig*.json) on this machine.");
+        field("Laya API key (if set on server)", layaKey);
+        hint("Laya runs on your machine: start it with  bash laya/start.sh  (Docker, CPU only). Its key is in "
+                + "~/.config/firstpick/laya.env. Leave the key blank if laya-serve runs without LAYA_API_KEY.");
+        hint("Keys you save are stored in plain text in Burp\u2019s extension preferences (~/.java/.userPrefs/burp/extensions/) on this machine. "
+                + "Removing the extension from Burp can clear them: keep your own copy of each key.");
 
         section("Suggest payloads", "A text model proposes inputs to try. Use Gemini, or a local / OpenAI-compatible model.");
         field("Payload provider", provider);
@@ -92,6 +102,8 @@ final class SettingsPanel extends JPanel {
                 + "DeepSeek: deepseek-chat,  Sarvam: deepseekv4.1-flash-1017,  Ollama: llama3.2:3b,  MLX: mlx-community/Llama-3.2-3B-Instruct-4bit.");
         area("Payload prompt", prompt);
         area("Refine prompt", refinePrompt);
+        area("Feature test-case prompt", featurePrompt);
+        hint("\u201cSuggest test cases for feature\u201d uses the same payload model (e.g. DeepSeek). $feature and $requests are filled in.");
 
         section("Saving", null);
         field("Results folder", resultsDir);
@@ -142,6 +154,7 @@ final class SettingsPanel extends JPanel {
         cfg.geminiKey = new String(geminiKey.getPassword()).trim();
         cfg.geminiDecisionModel = geminiModel.getText().trim();
         cfg.layaUrl = layaUrl.getText().trim();
+        cfg.layaKey = new String(layaKey.getPassword()).trim();
         cfg.payloadProvider = (String) provider.getSelectedItem();
         cfg.payloadModel = payloadModel.getText().trim();
         cfg.payloadUrl = payloadUrl.getText().trim();
@@ -149,6 +162,7 @@ final class SettingsPanel extends JPanel {
         cfg.payloadSendRaw = sendRaw.isSelected();
         cfg.payloadRefine = refine.isSelected();
         cfg.refinePrompt = refinePrompt.getText();
+        cfg.featurePrompt = featurePrompt.getText();
         cfg.resultsDir = resultsDir.getText().trim();
         cfg.payloadPrompt = prompt.getText();
     }

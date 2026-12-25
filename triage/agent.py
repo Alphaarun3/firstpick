@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from concurrent.futures import ThreadPoolExecutor
 
-from . import clients, http_parse, questions, redact, score
+from . import clients, features, http_parse, questions, redact, score
 
 STATIC = re.compile(r"\.(js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|mp4|webm)$", re.I)
 STAFF_WORDS = re.compile(r"(^|[/_.-])(admin\w*|manage\w*|internal|debug|console|staff|roles?|actuator)([/_.-]|$)", re.I)
@@ -61,9 +61,13 @@ def look_at(item: dict, model: str, decide=clients.decide) -> dict:
     r.params += [("cookie", n, "") for n in item.get("new_cookies", [])]
     ids = find_ids(r)
     rule = code_rule(r, ids)
+    ruled = features.by_rules(out["path"], [n for _, n, _ in r.params])
+    out.update(feature=features.STATIC if rule == "static file" else ruled or features.OTHER, feature_by="rules")
     if rule:
         return {**out, "reason": rule}
     ask = {**questions.ACCESS, **(questions.IDOR if ids else {}), **(questions.VALUES if ids or inputs(r) else {})}
+    if ruled is None:
+        ask["feature"] = features.question()          # same call, one more answer
     sent = redact.for_model(r, ids)
     out.update(by="model", sent_to_model=sent)
     found = code_tests(r)
@@ -71,6 +75,8 @@ def look_at(item: dict, model: str, decide=clients.decide) -> dict:
         d = decide(model, sent, ask)
     except clients.ModelError as e:          # no answer is never "skip"
         return {**out, "bucket": "check by hand", "reason": str(e), "tests": score.tests({}, [], found)}
+    if ruled is None:
+        out.update(feature=features.from_answer(d["answers"].get("feature")), feature_by="model")
     has_text = any(http_parse.id_kind(v) not in ("number", "random") for w, _, v in inputs(r) if w != "file")
     tests = score.tests(d["answers"], [k for _, _, k in ids], found, has_text)
     top = tests[0] if tests else {"score": 0.0, "bucket": "skip", "why": "nothing here fits a test well"}
@@ -99,7 +105,8 @@ def rank(items: list, model: str, decide=clients.decide) -> list:
             if key in first:
                 key = (*key, "cookie", *new)
             first[key], copies[key] = {**it, "new_cookies": new}, []
-    with ThreadPoolExecutor(8) as pool:
+    # A self-hosted Laya on a CPU answers one or two requests at a time; more just queue and time out.
+    with ThreadPoolExecutor(2 if model == "laya" else 8) as pool:
         rows = list(pool.map(lambda it: look_at(it, model, decide), first.values()))
     for row, key in zip(rows, first):
         row["same"] = copies[key]
