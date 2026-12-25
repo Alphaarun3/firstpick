@@ -217,13 +217,17 @@ public final class TriageExtension implements BurpExtension {
         if (ranking || crawlRunning) return;
         // What we already have: in-scope pages from proxy history and earlier crawls. Their links are read for free.
         Map<String, String> already = new LinkedHashMap<>();
-        Set<String> origins = new LinkedHashSet<>();
-        Map<String, Map<String, String>> auth = new HashMap<>();      // host -> Cookie / Authorization, latest wins
+        Map<String, String> origins = new LinkedHashMap<>();             // site -> where to start
+        Map<String, Map<String, String>> auth = new HashMap<>();      // site -> Cookie / Authorization, latest wins
         for (ProxyHttpRequestResponse p : api.proxy().history()) {
             HttpRequest r = p.finalRequest();
             if (!r.isInScope()) continue;
             String o = Crawler.origin(r.url());
-            if (o != null) origins.add(o + "/");
+            if (o != null) {
+                // The site's root if it's in scope; otherwise the shortest in-scope page seen (scope can be a folder).
+                String start = api.scope().isInScope(o + "/") ? o + "/" : o + r.pathWithoutQuery();
+                origins.merge(o, start, (a, b) -> a.length() <= b.length() ? a : b);
+            }
             if ("GET".equals(r.method())) already.put(r.url(), text(p.response()));
             Map<String, String> h = new LinkedHashMap<>();
             for (String name : new String[]{"Cookie", "Authorization"}) {
@@ -234,10 +238,10 @@ public final class TriageExtension implements BurpExtension {
         }
         synchronized (crawled) { for (HttpRequestResponse rr : crawled) already.put(rr.request().url(), text(rr.response())); }
 
-        JTextArea starts = new JTextArea(String.join("\n", origins), 4, 48);
+        JTextArea starts = new JTextArea(String.join("\n", origins.values()), 4, 48);
         JSpinner pages = new JSpinner(new SpinnerNumberModel(300, 10, 5000, 50));
         JSpinner delay = new JSpinner(new SpinnerNumberModel(250, 0, 5000, 50));
-        JCheckBox asMe = new JCheckBox("Crawl as me: copy Cookie and Authorization from my latest request to each site", !auth.isEmpty());
+        JCheckBox asMe = new JCheckBox("Crawl as me: use the Cookie and Authorization from my latest request to each site", !auth.isEmpty());
         asMe.setEnabled(!auth.isEmpty());
         JPanel form = new JPanel(new GridBagLayout());
         GridBagConstraints g = new GridBagConstraints();
@@ -253,7 +257,9 @@ public final class TriageExtension implements BurpExtension {
         g.gridx = 0; g.gridy++; g.gridwidth = 2;
         form.add(asMe, g);
         g.gridy++;
-        form.add(line("GET requests only. Links that look like logout, delete, reset, cancel or pay are skipped.", false, true), g);
+        form.add(line("GET requests only. Links whose words say they change something (logout, delete, change, update, send…) are skipped.", false, true), g);
+        g.gridy++;
+        form.add(line("Endpoints it finds but can't GET (POST in an API description, POST forms) are listed at the end, never sent.", false, true), g);
         g.gridy++;
         form.add(line("It doesn't run JavaScript: it reads API paths from scripts, but browsing the app finds more.", false, true), g);
         g.gridy++;
@@ -277,15 +283,27 @@ public final class TriageExtension implements BurpExtension {
         boolean useAuth = asMe.isSelected();
         Crawler.Limits limits = new Crawler.Limits((Integer) pages.getValue(), 6, ((Integer) delay.getValue()).longValue(), 3);
         RequestOptions opts = RequestOptions.requestOptions().withRedirectionMode(RedirectionMode.NEVER).withResponseTimeout(20_000);
+        // A cookie jar per site, like a browser: starts from your cookies (if crawling as you) and takes the site's
+        // Set-Cookie answers, so a rotated session cookie keeps working. Every 25 requests the latest Cookie and
+        // Authorization you sent through the proxy are read again, so a token you refresh in the browser is picked up.
+        Map<String, Map<String, String>> jar = new HashMap<>();
+        Map<String, String> bearer = new HashMap<>();
+        if (useAuth) auth.forEach((o, h) -> {
+            jar.put(o, cookies(h.get("Cookie")));
+            if (h.get("Authorization") != null) bearer.put(o, h.get("Authorization"));
+        });
+        AtomicInteger sent = new AtomicInteger();
         Crawler.Fetcher fetch = url -> {
+            String o = Crawler.origin(url);
+            if (useAuth && sent.incrementAndGet() % 25 == 0) refreshAuth(jar, bearer);
             HttpRequest req = HttpRequest.httpRequestFromUrl(url);
-            Map<String, String> h = useAuth ? auth.get(Crawler.origin(url)) : null;
-            if (h != null) for (Map.Entry<String, String> e : h.entrySet()) req = req.withAddedHeader(e.getKey(), e.getValue());
+            Map<String, String> c = jar.computeIfAbsent(o, k -> new LinkedHashMap<>());
+            if (!c.isEmpty()) req = req.withAddedHeader("Cookie", cookieHeader(c));
+            if (bearer.get(o) != null) req = req.withAddedHeader("Authorization", bearer.get(o));
             HttpRequestResponse rr = api.http().sendRequest(req, opts);
             if (rr == null || rr.response() == null) return null;
-            api.siteMap().add(rr);                                  // shows under Target, like a browsed page
-            synchronized (crawled) { crawled.add(rr); }
             HttpResponse res = rr.response();
+            for (var h : res.headers()) if (h.name().equalsIgnoreCase("Set-Cookie")) setCookie(c, h.value());
             return new Crawler.Page(url, res.statusCode(), res.headerValue("Content-Type"), res.headerValue("Location"), text(res), rr);
         };
         crawlStop.set(false);
@@ -298,7 +316,11 @@ public final class TriageExtension implements BurpExtension {
             String err = null;
             try {
                 res = new Crawler(fetch, api.scope()::isInScope, limits, crawlStop, new Crawler.Listener() {
-                    public void fetched(Crawler.Page p, int done, int queued) {
+                    public void fetched(Crawler.Page p, boolean keep, int done, int queued) {
+                        if (keep && p.payload() instanceof HttpRequestResponse rr) {     // 404s and 405s aren't ranked
+                            api.siteMap().add(rr);                  // shows under Target, like a browsed page
+                            synchronized (crawled) { crawled.add(rr); }
+                        }
                         long now = System.currentTimeMillis();
                         if (now - lastUi[0] < 300) return;
                         lastUi[0] = now;
@@ -322,13 +344,31 @@ public final class TriageExtension implements BurpExtension {
         crawlRunning = false;
         panel.crawling(false);
         if (r == null) { panel.error("The crawl stopped: " + error); return; }
-        String what = (r.stopped() ? "Crawl stopped: " : "Crawl finished: ") + r.fetched() + " pages fetched"
+        String what = (r.stopped() ? "Crawl stopped: " : "Crawl finished: ") + r.fetched() + " requests, " + r.kept()
+                + " pages kept (in Target → Site map)" + (r.fetched() > r.kept() ? ", " + (r.fetched() - r.kept()) + " not found" : "")
                 + (r.skippedRisky() > 0 ? ", " + r.skippedRisky() + " risky links skipped" : "")
-                + (r.errors() > 0 ? ", " + r.errors() + " failed" : "") + ". They're in Target → Site map.";
+                + (r.errors() > 0 ? ", " + r.errors() + " failed" : "") + ".";
         panel.message(what);
-        if (r.fetched() == 0) return;
-        int ask = JOptionPane.showConfirmDialog(panel, what + "\nRank the new endpoints now? Only ones not ranked before are asked about.",
-                "Crawl finished", JOptionPane.YES_NO_OPTION, JOptionPane.PLAIN_MESSAGE);
+        for (String o : r.notRequested()) api.logging().logToOutput("FirstPick crawl, not requested: " + o);
+        JPanel box = new JPanel();
+        box.setLayout(new BoxLayout(box, BoxLayout.Y_AXIS));
+        box.add(line(what, true, false));
+        if (r.authFailures() > 3)
+            box.add(line(r.authFailures() + " pages answered 401/403: your session may have expired. Log in again in the browser and crawl again.", false, false));
+        if (!r.notRequested().isEmpty()) {
+            box.add(Box.createVerticalStrut(8));
+            box.add(line(r.notRequested().size() + " endpoints found but not requested (they need POST/PUT/DELETE or a password). Test them by hand:", false, false));
+            JTextArea list = new JTextArea(String.join("\n", r.notRequested()), Math.min(12, r.notRequested().size()), 70);
+            list.setEditable(false);
+            list.setFont(look().code());
+            JScrollPane sp = new JScrollPane(list);
+            sp.setAlignmentX(0);
+            box.add(sp);
+        }
+        box.add(Box.createVerticalStrut(8));
+        box.add(line(r.kept() == 0 ? "Nothing new to rank." : "Rank the new endpoints now? Only ones not ranked before are asked about.", false, false));
+        if (r.kept() == 0) { JOptionPane.showMessageDialog(panel, box, "Crawl finished", JOptionPane.PLAIN_MESSAGE); return; }
+        int ask = JOptionPane.showConfirmDialog(panel, box, "Crawl finished", JOptionPane.YES_NO_OPTION, JOptionPane.PLAIN_MESSAGE);
         if (ask == JOptionPane.YES_OPTION) rankHistory();
     }
 
@@ -338,8 +378,58 @@ public final class TriageExtension implements BurpExtension {
         String type = String.valueOf(res.headerValue("Content-Type")).toLowerCase(Locale.ROOT);
         boolean texty = type.contains("text") || type.contains("json") || type.contains("javascript") || type.contains("xml")
                 || type.equals("null");
-        if (!texty || res.body().length() > 2_000_000) return "";
+        if (!texty) return "";
+        if (res.body().length() > Crawler.MAX_BODY)                  // big bundles: read the first 8 MB, don't skip them
+            return new String(res.body().subArray(0, Crawler.MAX_BODY).getBytes(), StandardCharsets.UTF_8);
         return res.bodyToString();
+    }
+
+    private static Map<String, String> cookies(String header) {
+        Map<String, String> m = new LinkedHashMap<>();
+        if (header == null) return m;
+        for (String part : header.split(";")) {
+            int eq = part.indexOf('=');
+            if (eq > 0) m.put(part.substring(0, eq).trim(), part.substring(eq + 1).trim());
+        }
+        return m;
+    }
+
+    private static String cookieHeader(Map<String, String> jar) {
+        StringBuilder b = new StringBuilder();
+        jar.forEach((k, v) -> b.append(b.length() == 0 ? "" : "; ").append(k).append('=').append(v));
+        return b.toString();
+    }
+
+    /** Apply one Set-Cookie answer: a new value replaces the old; an expired or emptied cookie is dropped. */
+    static void setCookie(Map<String, String> jar, String setCookie) {
+        String[] parts = setCookie.split(";");
+        int eq = parts[0].indexOf('=');
+        if (eq <= 0) return;
+        String name = parts[0].substring(0, eq).trim(), value = parts[0].substring(eq + 1).trim();
+        boolean gone = value.isEmpty() || value.equalsIgnoreCase("deleted");
+        for (int i = 1; i < parts.length; i++) {
+            String a = parts[i].trim().toLowerCase(Locale.ROOT);
+            if (a.startsWith("max-age=") && a.substring(8).trim().matches("-?0+|-\\d+")) gone = true;
+            if (a.startsWith("expires=") && a.matches(".*(19[0-9]{2}|1970).*")) gone = true;
+        }
+        if (gone) jar.remove(name); else jar.put(name, value);
+    }
+
+    /** Take the newest Cookie / Authorization you sent through the proxy (the last 300 requests) for each site. */
+    private void refreshAuth(Map<String, Map<String, String>> jar, Map<String, String> bearer) {
+        try {
+            List<ProxyHttpRequestResponse> h = api.proxy().history();
+            Set<String> gotAuth = new HashSet<>(), gotCookie = new HashSet<>();
+            for (int i = h.size() - 1; i >= Math.max(0, h.size() - 300); i--) {    // newest first: first seen wins
+                HttpRequest r = h.get(i).finalRequest();
+                String o = Crawler.origin(r.url());
+                if (o == null || !jar.containsKey(o)) continue;
+                String a = r.headerValue("Authorization");
+                if (a != null && !a.isBlank() && gotAuth.add(o)) bearer.put(o, a);
+                String c = r.headerValue("Cookie");
+                if (c != null && !c.isBlank() && gotCookie.add(o)) jar.get(o).putAll(cookies(c));
+            }
+        } catch (RuntimeException ignored) { }
     }
 
     private void rank(Callable<List<Agent.Msg>> source) {

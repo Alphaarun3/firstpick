@@ -67,20 +67,34 @@ features tree. In the middle, the selected feature's **Requests** and **Test cas
    Burp and choose "Rank selected with FirstPick" to rank just those.
 
 ### Crawl scope (for Burp Community)
-Burp Community has no crawler, so FirstPick has a small one. Click **Crawl scope**, check the start URLs (taken from
-your in-scope history), the page limit and the wait between requests, and click **Crawl**. Then:
-- It sends **GET requests only**, and only to URLs in Burp's target scope.
-- It never follows links that look like they change something (logout, delete, reset, cancel, pay, …). It skips
-  images, fonts and other static files.
-- It finds links in HTML, redirects, robots.txt, sitemap.xml, and API paths quoted in JavaScript and JSON. Pages
-  already in your proxy history are read for links without being requested again.
-- **Crawl as me** copies the Cookie and Authorization headers from your latest request to each site, so it sees what
-  you see when logged in. Untick it to crawl as a visitor.
-- Pages it fetches appear in **Target → Site map** (not Proxy history) and are included when you rank. When it
-  finishes, it offers to rank the new endpoints. **Stop crawl** stops it after the current request.
+Burp Community has no crawler, so FirstPick has a small one. Click **Crawl scope**, check the start URLs (your
+in-scope sites, or the shortest in-scope page if your scope is a folder), the page limit and the wait between
+requests, and click **Crawl**.
 
-It doesn't run JavaScript, so on single-page apps browsing the app yourself still finds more. Use it only on labs and
-targets you have permission to test.
+What it never does:
+- send anything but **GET**, or request a URL outside Burp's target scope;
+- follow a link whose words say it changes something: logout, delete, change, update, edit, add, send, save, reset,
+  cancel, pay… Words are split at `/ - _ . ? =` and camelCase, so `deleteUser` and `/rest/user/change-password` are
+  skipped but `dropdown.js` and `/address` are not;
+- submit POST forms or forms with a password or file field, or call non-GET API operations. These are **listed** at
+  the end (and in the extension output) for you to test by hand.
+
+Where it finds pages: HTML links and scripts; GET forms, filled with harmless values (`q=test`, numbers `1`);
+redirects; robots.txt and sitemap.xml; OpenAPI/Swagger files at the usual places (`/openapi.json`, `/v2/api-docs`…),
+whose GET paths it visits; and JavaScript, JSON and source maps, up to 8 MB each: quoted paths like `"/api/Products"`,
+API-looking relative paths like `"rest/products"`, lazy-loaded chunks and `sourceMappingURL`. Pages already in your
+proxy history are read for links without being requested again.
+
+- Pages that answer 404, 405, 410 or 501 aren't kept. A 405 is listed as "probably POST".
+- Numbered or ID-like path parts count as one page: `/product/1`…`/product/500` uses 3 requests, not 500.
+- **Crawl as me** starts from the Cookie and Authorization of your latest request to each site, keeps cookies the
+  site sets during the crawl, and every 25 requests picks up a newer token you sent from the browser. If many pages
+  answer 401/403 it tells you the session may have expired.
+- Kept pages appear in **Target → Site map** and are included when you rank; it offers to rank when done.
+  **Stop crawl** stops after the current request.
+
+It doesn't run JavaScript or click through the app, so browsing the app yourself still finds more. Use it only on
+labs and targets you have permission to test.
 
 **Only new requests are ranked.** Endpoints already in the saved assessment are reused at no cost; the new ones get a
 **NEW** label. Tick **Ask again about endpoints already ranked** in the cost dialog to redo everything.
