@@ -3,6 +3,10 @@ package triage;
 import burp.api.montoya.persistence.Preferences;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 /** Settings the user sets in the Settings tab. Saved in Burp so they survive a restart. API keys stay on this machine. */
 final class Config {
@@ -25,6 +29,14 @@ final class Config {
     String featurePrompt = DEFAULT_FEATURE;       // feature test cases (business logic), same text model as payloads
     String resultsDir = new File(System.getProperty("user.home"), "FirstPick-results").getAbsolutePath();
 
+    /** A saved text model (payloads, test cases, feature labels). Several can be saved; one is active. */
+    record TextModel(String name, String provider, String model, String url, String key) {
+        boolean local() { return "openai".equals(provider) && url.matches("https?://(localhost|127\\.|10\\.|192\\.168\\.|\\[::1]).*"); }
+    }
+
+    final List<TextModel> textModels = new ArrayList<>();
+    String activeTextModel = "";
+
     Config(Preferences store) {
         this.store = store;
         decisionModel = get("decisionModel", decisionModel);
@@ -43,6 +55,68 @@ final class Config {
         refinePrompt = get("refinePrompt", refinePrompt);
         featurePrompt = get("featurePrompt", featurePrompt);
         resultsDir = get("resultsDir", resultsDir);
+        loadTextModels();
+    }
+
+    /** A copy that uses another text model, for testing it without touching the live settings. */
+    Config withTextModel(TextModel t) {
+        Config c = new Config(store);
+        c.decisionModel = decisionModel;
+        c.payloadSendRaw = payloadSendRaw;
+        c.payloadRefine = payloadRefine;
+        c.payloadProvider = t.provider(); c.payloadModel = t.model(); c.payloadUrl = t.url(); c.payloadKey = t.key();
+        return c;
+    }
+
+    private void loadTextModels() {
+        textModels.clear();
+        try {
+            Object o = Json.parse(get("textModels", "[]"));
+            if (o instanceof List<?> l)
+                for (Object x : l)
+                    if (x instanceof Map<?, ?> m && m.get("name") != null)
+                        textModels.add(new TextModel(str(m.get("name")), str(m.get("provider")), str(m.get("model")),
+                                str(m.get("url")), str(m.get("key"))));
+        } catch (RuntimeException ignored) {
+        }
+        if (textModels.isEmpty())             // settings from before saved models: they become the first one
+            textModels.add(new TextModel(payloadModel, payloadProvider, payloadModel, payloadUrl, payloadKey));
+        activeTextModel = get("activeTextModel", textModels.get(0).name());
+        useTextModel(activeTextModel);
+    }
+
+    private static String str(Object o) { return o == null ? "" : String.valueOf(o); }
+
+    TextModel textModel(String name) {
+        for (TextModel t : textModels) if (t.name().equals(name)) return t;
+        return null;
+    }
+
+    /** Make a saved model the active one: the payload fields the rest of FirstPick reads are set from it. */
+    void useTextModel(String name) {
+        TextModel t = textModel(name);
+        if (t == null) t = textModels.get(0);
+        activeTextModel = t.name();
+        payloadProvider = t.provider();
+        payloadModel = t.model();
+        payloadUrl = t.url();
+        payloadKey = t.key();
+    }
+
+    /** Add a model, or replace the one with the same name (or the one being renamed from `oldName`). */
+    void putTextModel(String oldName, TextModel t) {
+        int at = -1;
+        for (int i = 0; i < textModels.size(); i++)
+            if (textModels.get(i).name().equals(oldName == null ? t.name() : oldName)) at = i;
+        textModels.removeIf(x -> x.name().equals(t.name()) || x.name().equals(oldName));
+        if (at >= 0 && at <= textModels.size()) textModels.add(at, t); else textModels.add(t);
+        if (oldName != null && oldName.equals(activeTextModel)) activeTextModel = t.name();
+    }
+
+    void removeTextModel(String name) {
+        if (textModels.size() <= 1) return;   // always keep one
+        textModels.removeIf(t -> t.name().equals(name));
+        if (name.equals(activeTextModel)) useTextModel(textModels.get(0).name());
     }
 
     private String get(String key, String fallback) {
@@ -80,6 +154,15 @@ final class Config {
         set("refinePrompt", refinePrompt);
         set("featurePrompt", featurePrompt);
         set("resultsDir", resultsDir);
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (TextModel t : textModels) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("name", t.name()); m.put("provider", t.provider()); m.put("model", t.model());
+            m.put("url", t.url()); m.put("key", t.key());
+            list.add(m);
+        }
+        set("textModels", Json.write(list));
+        set("activeTextModel", activeTextModel);
     }
 
     private void set(String key, String value) {

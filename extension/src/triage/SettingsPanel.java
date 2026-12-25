@@ -12,6 +12,7 @@ final class SettingsPanel extends JPanel {
     private final Models models;
     private final Consumer<Runnable> background;
     private Consumer<String> onModel = m -> {};
+    private Runnable onTextModels = () -> {};
     private boolean muting = false;
 
     private final JComboBox<String> decision = new JComboBox<>(Models.DECISION.toArray(new String[0]));
@@ -21,10 +22,8 @@ final class SettingsPanel extends JPanel {
     private final JTextField layaUrl = new JTextField();
     private final JPasswordField layaKey = new JPasswordField();
 
-    private final JComboBox<String> provider = new JComboBox<>(new String[]{"gemini", "openai"});
-    private final JTextField payloadModel = new JTextField();
-    private final JTextField payloadUrl = new JTextField();
-    private final JPasswordField payloadKey = new JPasswordField();
+    private final JComboBox<String> textModel = new JComboBox<>();
+    private final JLabel textModelInfo = new JLabel(" ");
     private final JCheckBox sendRaw = new JCheckBox("Send full request + response (local models only; skips secret-stripping)");
     private final JCheckBox refine = new JCheckBox("Refine in a second call (slower, better payloads)");
     private final JTextArea prompt = new JTextArea(8, 40);
@@ -51,10 +50,6 @@ final class SettingsPanel extends JPanel {
         geminiModel.setText(cfg.geminiDecisionModel);
         layaUrl.setText(cfg.layaUrl);
         layaKey.setText(cfg.layaKey);
-        provider.setSelectedItem(cfg.payloadProvider);
-        payloadModel.setText(cfg.payloadModel);
-        payloadUrl.setText(cfg.payloadUrl);
-        payloadKey.setText(cfg.payloadKey);
         sendRaw.setSelected(cfg.payloadSendRaw);
         refine.setSelected(cfg.payloadRefine);
         prompt.setText(cfg.payloadPrompt);
@@ -84,16 +79,19 @@ final class SettingsPanel extends JPanel {
         hint("Keys you save are stored in plain text in Burp\u2019s extension preferences (~/.java/.userPrefs/burp/extensions/) on this machine. "
                 + "Removing the extension from Burp can clear them: keep your own copy of each key.");
 
-        section("Suggest payloads", "A text model proposes inputs to try. Use Gemini, or a local / OpenAI-compatible model.");
-        field("Payload provider", provider);
-        field("Payload model", payloadModel);
-        field("Endpoint URL (openai)", payloadUrl);
-        field("Payload API key (cloud only)", payloadKey);
-        JButton testPayload = new JButton("Test payload model");
+        section("Text models", "Write payload ideas, test cases and feature labels. Save as many as you like and switch "
+                + "between them here or from the FirstPick tab.");
+        field("Active text model", textModel);
+        wide(textModelInfo);
+        JButton add = new JButton("Add model\u2026"), edit = new JButton("Edit\u2026"), remove = new JButton("Remove");
+        JPanel tm = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        tm.add(add); tm.add(edit); tm.add(remove);
+        wide(tm);
+        JButton testPayload = new JButton("Test active text model");
         buttonRow(testPayload, payloadResult);
         wide(refine);
         wide(sendRaw);
-        hint("openai = any OpenAI-compatible endpoint (key sent as Bearer).\n"
+        hint("Add model offers presets for DeepSeek, Sarvam, Gemini, Ollama and MLX. Any OpenAI-compatible endpoint works (key sent as Bearer).\n"
                 + "DeepSeek:  https://api.deepseek.com/chat/completions      "
                 + "Sarvam (DeepSeek):  https://api.sarvam.ai/v2/chat/completions      "
                 + "Ollama:  http://localhost:11434/v1/chat/completions      "
@@ -103,7 +101,7 @@ final class SettingsPanel extends JPanel {
         area("Payload prompt", prompt);
         area("Refine prompt", refinePrompt);
         area("Feature test-case prompt", featurePrompt);
-        hint("\u201cSuggest test cases for feature\u201d uses the same payload model (e.g. DeepSeek). $feature and $requests are filled in.");
+        hint("Generate test cases uses the active text model too. $feature and $requests are filled in.");
 
         section("Saving", null);
         field("Results folder", resultsDir);
@@ -122,20 +120,71 @@ final class SettingsPanel extends JPanel {
         add(bar, BorderLayout.SOUTH);
 
         decision.addActionListener(e -> { if (!muting) { pull(); cfg.save(); onModel.accept((String) decision.getSelectedItem()); } });
-        provider.addActionListener(e -> { if (!muting) syncProvider(); });
+        textModel.addActionListener(e -> {
+            if (muting || textModel.getSelectedItem() == null) return;
+            cfg.useTextModel((String) textModel.getSelectedItem());
+            cfg.save();
+            syncProvider();
+            onTextModels.run();
+        });
+        add.addActionListener(e -> addTextModel());
+        edit.addActionListener(e -> {
+            Config.TextModel cur = cfg.textModel(cfg.activeTextModel);
+            Config.TextModel t = TextModelDialog.show(this, cfg, cur, c -> models.testConnection(c, true));
+            if (t == null) return;
+            cfg.putTextModel(cur.name(), t);
+            cfg.useTextModel(t.name());
+            cfg.save();
+            reloadTextModels();
+            onTextModels.run();
+        });
+        remove.addActionListener(e -> {
+            if (cfg.textModels.size() <= 1) { payloadResult.setText("  Keep at least one text model."); return; }
+            String n = cfg.activeTextModel;
+            if (JOptionPane.showConfirmDialog(this, "Remove the text model \"" + n + "\" and its saved key?", "Remove text model",
+                    JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) return;
+            cfg.removeTextModel(n);
+            cfg.save();
+            reloadTextModels();
+            onTextModels.run();
+        });
         save.addActionListener(e -> { pull(); cfg.save(); saved.setText("  Saved."); });
         testDecision.addActionListener(e -> test(decisionResult, false));
         testPayload.addActionListener(e -> test(payloadResult, true));
 
+        reloadTextModels();
+    }
+
+    /** Show where the active text model lives; full requests can only go to an OpenAI-compatible endpoint. */
+    private void syncProvider() {
+        Config.TextModel t = cfg.textModel(cfg.activeTextModel);
+        boolean openai = t != null && "openai".equals(t.provider());
+        sendRaw.setEnabled(openai);
+        textModelInfo.setText(t == null ? " " : "<html><span style='color:gray'>" + (openai ? t.url() : "Gemini API, uses the Gemini key above")
+                + " \u00B7 model " + t.model() + (openai ? (t.key().isEmpty() ? " \u00B7 no key" : " \u00B7 key saved") : "")
+                + (t.local() ? " \u00B7 runs on your network" : "") + "</span></html>");
+    }
+
+    /** Refill the list of saved text models (after a change here or in the FirstPick tab). */
+    void reloadTextModels() {
+        muting = true;
+        textModel.removeAllItems();
+        for (Config.TextModel t : cfg.textModels) textModel.addItem(t.name());
+        textModel.setSelectedItem(cfg.activeTextModel);
+        muting = false;
         syncProvider();
     }
 
-    /** Grey out the fields that don't apply to the chosen payload provider, so it's obvious what to fill. */
-    private void syncProvider() {
-        boolean openai = "openai".equals(provider.getSelectedItem());
-        payloadUrl.setEnabled(openai);
-        payloadKey.setEnabled(openai);
-        sendRaw.setEnabled(openai);
+    void onTextModelsChange(Runnable r) { onTextModels = r; }
+
+    private void addTextModel() {
+        Config.TextModel t = TextModelDialog.show(this, cfg, null, c -> models.testConnection(c, true));
+        if (t == null) return;
+        cfg.putTextModel(null, t);
+        cfg.useTextModel(t.name());
+        cfg.save();
+        reloadTextModels();
+        onTextModels.run();
     }
 
     private void test(JLabel where, boolean payload) {
@@ -155,10 +204,6 @@ final class SettingsPanel extends JPanel {
         cfg.geminiDecisionModel = geminiModel.getText().trim();
         cfg.layaUrl = layaUrl.getText().trim();
         cfg.layaKey = new String(layaKey.getPassword()).trim();
-        cfg.payloadProvider = (String) provider.getSelectedItem();
-        cfg.payloadModel = payloadModel.getText().trim();
-        cfg.payloadUrl = payloadUrl.getText().trim();
-        cfg.payloadKey = new String(payloadKey.getPassword()).trim();
         cfg.payloadSendRaw = sendRaw.isSelected();
         cfg.payloadRefine = refine.isSelected();
         cfg.refinePrompt = refinePrompt.getText();

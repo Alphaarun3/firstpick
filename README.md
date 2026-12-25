@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.png" alt="FirstPick, AI request ranker" width="320"></p>
+
 # FirstPick: what should I test first?
 
 A Burp Suite extension with an AI agent. It reads your proxy history and says, for each request, **which bugs are
@@ -29,7 +31,12 @@ In Burp: **Extensions > Installed > Add > Java >** choose `firstpick.jar`. Two t
 2. Paste the API key for your model. For `laya`, that's the key `laya/start.sh` made (see below), or blank if your
    laya-serve has no `LAYA_API_KEY`. Keys are stored by Burp on this machine.
 3. Click **Test connection**. You should see "OK: ... answered."
-4. **Save settings.** Keys you save are stored in plain text in Burp's user config
+4. **Text models** write payload ideas, test cases and feature labels. Click **Add model…**, start from a preset
+   (DeepSeek, Sarvam, Gemini, Ollama, MLX, or any OpenAI-compatible endpoint), give it a name, add its key if it is
+   hosted, and click **Test**. Save as many as you like. The FirstPick tab's header has both pickers: **Decision model**
+   (jev, gemini, laya) and **Text model** (your saved models, plus **Add model…**), so you can switch without leaving
+   the tab. Settings made by older versions become your first saved text model.
+5. **Save settings.** Keys you save are stored in plain text in Burp's user config
    (Java preferences under `~/.java/.userPrefs/burp/extensions/`) on this machine. Removing the extension from Burp
    can clear them, so keep your own copy of each key.
 
@@ -47,37 +54,64 @@ On a laptop CPU one request takes Laya about 10–20 s (around 1 s per question)
 and waits up to 3 minutes each: ranking 50 different endpoints takes several minutes. Jev or Gemini are much faster.
 
 ## Use (in the FirstPick tab)
-1. Set your target scope in Burp and browse the site through Burp.
-2. **Rank proxy history.** Each request shows what to test for, best first. The **Show** menu filters by bug type.
-3. Click a row to read WHAT TO TEST HERE, the model's answers, and exactly what it was shown (secrets removed).
-4. **Send to Repeater**, then test by hand with your own steps. Right-click any requests and "Rank selected with FirstPick" also works.
+The tab follows Burp's light or dark theme and its fonts. Across the top: **Target** (in-scope requests or all proxy
+history), **Decision model**, the text model, **Rank proxy history**, and the **Assessment** menu. On the left, the
+features tree. In the middle, the selected feature's **Requests** and **Test cases**. Below, the selected item.
+
+1. Add your target to Burp's scope and browse the site through Burp. Log in and use every feature.
+2. Click **Rank proxy history** (Ctrl+Enter). First it shows what the run will cost, for example *"38 calls to jev,
+   1 call to deepseek-chat to sort 12 unclear endpoints"*, with nothing sent yet. Rows appear as answers arrive;
+   the button turns into **Cancel ranking**, and cancelling keeps every answer already received.
+3. Click a row. **AI notes** says what to test there and why; **Request / Response** shows both like Repeater;
+   **Payloads** holds payload ideas. **Send to Repeater** (Ctrl+R) and test by hand. Right-click requests anywhere in
+   Burp and choose "Rank selected with FirstPick" to rank just those.
+
+**Only new requests are ranked.** Endpoints already in the saved assessment are reused at no cost; the new ones get a
+**NEW** label. Tick **Ask again about endpoints already ranked** in the cost dialog to redo everything.
+
+The score is a priority, not the chance of a bug. "Skip" means low priority, not safe. If a model call fails, the row
+says **check by hand**, never skip, and the status line says how many calls failed.
 
 ### Feature groups
-Each row also gets a **Feature**: Dashboard, Login & signup, Change password, Profile & account, Add funds,
-Transfer & payments, Transactions & orders, Cart, Products & search, Messages & reviews, Files & uploads, Admin, or
-Other. The tree on the left shows them like Burp's site map: a folder per feature, its endpoints inside, coloured by
-priority. Click a folder to list that feature, or an endpoint to jump to its row. The **Feature** menu and **Group by
-feature** do the same from the toolbar. Code rules on the path and parameter names decide first; the endpoints they
-can't place go to the text model (DeepSeek, Gemini or a local model) together in one call, as method, path and
-parameter names only (no values, headers or bodies). If that call fails they stay in Other and the status line says why. The words for each feature are in `triage/features.json`, used by both the extension and the
+Each endpoint gets a feature: Dashboard, Login & signup, Change password, Profile & account, Add funds, Transfer &
+payments, Transactions & orders, Cart, Products & search, Messages & reviews, Files & uploads, Admin, or Other. The
+tree shows them like Burp's site map: a folder per feature with its endpoint count, an orange badge for how many to
+test now, and how many test cases are done. Click a folder to work on that feature, or an endpoint to jump to it.
+Code rules on the path and parameter names decide first; the endpoints they can't place go to the text model together
+in one call, as method, path and parameter names only (no values, headers or bodies). If that call fails they stay in
+Other and the feature header says why. The words for each feature are in `triage/features.json`, shared with the
 Python package: edit them to fit an app, then rebuild. FirstPick doesn't crawl: it groups what is in proxy history.
 
 ### Feature test cases (business logic)
-Injection bugs are what the ranking finds; logic bugs live in how a feature's steps fit together. Pick a feature in the
-**Feature** menu (or select one of its rows) and click **Suggest test cases for feature**. One call to the **payload
-model** (DeepSeek, Gemini or a local model) gets that feature's requests in the order you sent them, one per endpoint,
-secrets removed (raw only with **Send full request** on, for a local model). It describes how the feature works and
-returns up to 10 test cases, each with steps, what a secure app should do, the requests it uses and a risk level. They
-show as a checklist and are saved to the results folder. Edit the wording in **Settings → Feature test-case prompt**.
-AI-generated: review each one; FirstPick never sends anything.
+Injection bugs are what the ranking finds; logic bugs live in how a feature's steps fit together. Pick a feature and
+click **Generate test cases for** it. One call to the text model gets that feature's requests in the order you sent
+them, one per endpoint, secrets removed (raw only with **Send full request** on, for a local model). It describes how
+the feature works and returns up to 10 test cases. The **Test cases** tab lists them with a progress bar; set the
+status with **Pass / Fail / N/A** or the keys **P / F / N**. Selecting one shows its idea, steps to tick off, what a
+secure app should do, your notes, and the requests it uses (each with **View** and **Repeater**). Generating again
+replaces only the cases you haven't touched. AI-generated: review each one; FirstPick never sends anything.
 
-The score is a priority, not the chance of a bug. "Skip" means low priority, not safe. If the model can't answer, the
-row says **check by hand**, never skip.
+**Evidence.** In Repeater (or anywhere in Burp), right-click a request and choose **Attach to FirstPick test case…**.
+Pick the case, add a note, optionally set Pass or Fail, and the request and response are saved on that case's
+**Evidence** tab.
+
+### Saved assessment and the AI call log
+Burp Community can't save projects, and model calls cost money, so FirstPick keeps the whole assessment itself:
+ranked requests with their responses, every AI answer, payload ideas, test cases, statuses, notes, ticked steps,
+evidence and the call log. It saves after every change to `firstpick-assessment.json` in the results folder and
+brings it back when Burp or the extension starts again, with no model calls. **Assessment → Export…** writes a copy
+to a file you choose, **Import…** opens one (it replaces the current assessment), and **New assessment…** clears it.
+Responses over 3 MB are saved without their body. The file holds full requests and responses, cookies and tokens
+included: it is written owner-only, so keep exports private too.
+
+**Assessment → AI call log…** lists every model call: time, model, what it was for, how long it took, tokens in and
+out (where the provider reports them) and the result, with totals per model. Use it with your provider's prices to
+see what an assessment cost.
 
 ## Suggest payloads (optional)
-Select a row and click **Suggest payloads**. A **text model** reads the request and lists inputs to try. Each idea
-loads into the **Payload** box; pick one and click **Send to Repeater with payload** to open Repeater with that
-payload already inserted into the parameter (URL/body values are URL-encoded for you). FirstPick never sends the
+Select a row and click **Suggest payloads** (pick the bug type if the row has several). A **text model** reads the
+request and lists inputs to try in the **Payloads** tab; pick one and click **Open in Repeater with this payload** to
+open Repeater with that payload already inserted into the parameter (URL/body values are URL-encoded for you). FirstPick never sends the
 request — you review and send it in Repeater.
 
 **Choose the text model in Settings → Payload provider:**

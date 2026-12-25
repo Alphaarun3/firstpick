@@ -22,6 +22,8 @@ final class Agent {
         String bucket = "skip", method = "", host = "", path = "", reason = "", detail = "";
         String feature = Features.OTHER, featureBy = "rules";
         String endpoint = null;          // "METHOD | path | params" when the path rules couldn't place it: the LLM labels it
+        String key = "";                 // host, method, path shape and parameter names: the same key = the same endpoint
+        boolean fresh = false;           // ranked in the latest run (shown as NEW); not saved
         double score = 0;
         List<Score.Test> tests = List.of();
         int same = 0;
@@ -85,6 +87,7 @@ final class Agent {
         Map<String, Object> view = Analyze.modelView(r, ids, 1500);
         Map<String, Answer> answers;
         try {
+            Models.PURPOSE.set("Rank " + row.method + " " + r.path());
             answers = models.decide(cfg, Json.write(view), questions);
         } catch (Models.ModelException e) {
             row.bucket = "check by hand";
@@ -129,39 +132,76 @@ final class Agent {
         return b.toString();
     }
 
-    List<Row> rank(Config cfg, List<Msg> items, java.util.function.Consumer<String> progress) {
+    /** What a ranking would do, worked out without calling any model, so the tester sees the cost first. */
+    record Plan(int requests, int endpoints, int known, int byCode, int toAsk, int unclear) {
+        int textCalls() { return (unclear + 149) / 150; }
+    }
+
+    Plan plan(List<Msg> items, Set<String> known, boolean askAgain) {
+        Map<String, Msg> first = firstOfEach(items);
+        int k = 0, code = 0, ask = 0, unclear = 0;
+        for (Map.Entry<String, Msg> e : first.entrySet()) {
+            if (!askAgain && known.contains(e.getKey())) { k++; continue; }
+            Msg m = e.getValue();
+            Analyze.Req r = Analyze.read(m.req(), m.resp());
+            String rule = codeRule(r, Analyze.ids(r));
+            if (rule != null) code++; else ask++;
+            if (!"static file".equals(rule) && Features.byRules(m.req().path(), r.params().stream().map(Analyze.Param::name).toList()) == null)
+                unclear++;
+        }
+        return new Plan(items.size(), first.size(), k, code, ask, unclear);
+    }
+
+    private static Map<String, Msg> firstOfEach(List<Msg> items) {
+        Map<String, Msg> first = new LinkedHashMap<>();
+        for (Msg m : items) first.putIfAbsent(template(m), m);
+        return first;
+    }
+
+    /** Rank the endpoints not already known (all of them when askAgain). Each finished row goes to onRow at once, so
+     *  the table fills while it runs. Cancel stops new questions; rows already answered are still returned and kept. */
+    List<Row> rank(Config cfg, List<Msg> items, Set<String> known, boolean askAgain,
+                   java.util.function.Consumer<Row> onRow, java.util.function.Consumer<String> progress,
+                   java.util.concurrent.atomic.AtomicBoolean cancel) {
         Map<String, Msg> first = new LinkedHashMap<>();
         Map<String, List<Integer>> copies = new HashMap<>();
         for (Msg m : items) {
             String key = template(m);
+            if (!askAgain && known.contains(key)) continue;
             if (first.containsKey(key)) copies.get(key).add(m.id());
             else { first.put(key, m); copies.put(key, new ArrayList<>()); }
         }
         int total = first.size();
         java.util.concurrent.atomic.AtomicInteger done = new java.util.concurrent.atomic.AtomicInteger();
-        List<Msg> todo = new ArrayList<>(first.values());
         // A self-hosted Laya on a CPU answers one or two requests at a time; more just queue and time out.
         ExecutorService pool = Executors.newFixedThreadPool("laya".equals(cfg.decisionModel) ? 2 : 8);
-        List<Row> rows;
+        List<Row> rows = Collections.synchronizedList(new ArrayList<>());
         try {
-            rows = pool.invokeAll(todo.stream().<Callable<Row>>map(m -> () -> {
-                Row r = lookAt(cfg, m);
-                progress.accept("Asked " + done.incrementAndGet() + " / " + total + "...");
-                return r;
-            }).toList()).stream().map(f -> {
-                try { return f.get(); } catch (Exception e) { Row r = new Row(); r.bucket = "check by hand"; r.reason = String.valueOf(e.getMessage()); return r; }
-            }).collect(Collectors.toList());
+            List<Callable<Void>> jobs = new ArrayList<>();
+            for (Map.Entry<String, Msg> e : first.entrySet())
+                jobs.add(() -> {
+                    if (cancel.get()) return null;
+                    Row r;
+                    try { r = lookAt(cfg, e.getValue()); }
+                    catch (RuntimeException ex) { r = new Row(); r.id = e.getValue().id(); r.bucket = "check by hand"; r.reason = String.valueOf(ex.getMessage()); }
+                    r.key = e.getKey();
+                    r.same = copies.get(e.getKey()).size();
+                    rows.add(r);
+                    onRow.accept(r);
+                    progress.accept("Asked " + done.incrementAndGet() + " / " + total);
+                    return null;
+                });
+            pool.invokeAll(jobs);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return List.of();
         } finally {
             pool.shutdownNow();
         }
-        List<String> keys = new ArrayList<>(first.keySet());
-        for (int i = 0; i < rows.size(); i++) rows.get(i).same = copies.get(keys.get(i)).size();
-        labelFeatures(cfg, rows, progress);
-        rows.sort(Comparator.comparingInt((Row r) -> ORDER.getOrDefault(r.bucket, 3)).thenComparing(r -> -r.score));
-        return rows;
+        List<Row> out = new ArrayList<>(rows);
+        if (!cancel.get()) labelFeatures(cfg, out, progress);
+        else for (Row r : out) r.detail = "FEATURE: " + r.feature + "  (ranking was cancelled before features were sorted)\n\n" + r.detail;
+        out.sort(Comparator.comparingInt((Row r) -> ORDER.getOrDefault(r.bucket, 3)).thenComparing(r -> -r.score));
+        return out;
     }
 
     /** Last ranking's note about feature labelling, for the status line ("" when the rules placed everything). */
@@ -176,6 +216,7 @@ final class Agent {
             progress.accept("Sorting " + unclear.size() + " unclear endpoints into features with " + cfg.payloadModel + "...");
             List<String> lines = unclear.stream().map(r -> r.id + " | " + r.endpoint).toList();
             try {
+                Models.PURPOSE.set("Sort " + unclear.size() + " unclear endpoints into features");
                 Map<String, String> got = models.labelFeatures(cfg, lines);
                 for (Row r : unclear) {
                     r.feature = got.getOrDefault(String.valueOf(r.id), Features.OTHER);
@@ -208,6 +249,7 @@ final class Agent {
         String params = Analyze.inputs(r).stream().map(Analyze.Param::name).distinct().collect(Collectors.joining(", "));
         String requestText = cfg.payloadSendRaw ? rawContext(m) : Json.write(view);
         String refine = cfg.payloadRefine ? cfg.refinePrompt : null;
+        Models.PURPOSE.set("Payload ideas: " + bug + " on " + m.req().method() + " " + r.path());
         Models.Payloads p = models.suggestPayloads(cfg, bug, params, requestText, cfg.payloadPrompt, refine);
         String saved = save(cfg, bug, r, view, p, cfg.payloadSendRaw);
         return new Suggestion(p.model(), p.list(), saved);
@@ -237,6 +279,7 @@ final class Agent {
             b.append(++n).append(". ").append(one).append("\n");
         }
         if (n == 0) throw new Models.ModelException("no requests in this feature");
+        Models.PURPOSE.set("Test cases: " + feature + " (" + n + " requests)");
         Models.FeatureTests t = models.featureTests(cfg, feature, b.toString());
         return new FeatureResult(feature, n, t, saveFeature(cfg, feature, unique.values().iterator().next().host(), t, b.toString()));
     }

@@ -15,6 +15,7 @@ cp ../triage/refine_prompt.txt build/classes/refine_prompt.txt
 cp ../triage/features.json build/classes/features.json
 cp ../triage/feature_prompt.txt build/classes/feature_prompt.txt
 cp ../triage/feature_label_prompt.txt build/classes/feature_label_prompt.txt
+cp res/logo-*.png build/classes/
 jar cf build/firstpick.jar -C build/classes .
 cp build/firstpick.jar firstpick.jar
 echo "Built: $(pwd)/build/firstpick.jar (also copied to $(pwd)/firstpick.jar)"

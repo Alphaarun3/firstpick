@@ -24,6 +24,35 @@ final class Models {
 
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(6)).build();
 
+    /** One AI call, for the call log: when, which model, what for, how long, tokens in and out (0 if not reported). */
+    record Call(String at, String model, String purpose, long ms, int in, int out, String result) {}
+
+    /** What the current thread's next call is for; set by Agent just before it calls. */
+    static final ThreadLocal<String> PURPOSE = ThreadLocal.withInitial(() -> "");
+    private static final ThreadLocal<String> MODEL = ThreadLocal.withInitial(() -> "");
+    volatile java.util.function.Consumer<Call> log = c -> {};
+
+    private void record(long t0, Map<?, ?> body, String result) {
+        int in = 0, out = 0;
+        if (body != null) {
+            if (body.get("usage") instanceof Map<?, ?> u) {
+                in = num(u.get("prompt_tokens"), u.get("input_tokens"));
+                out = num(u.get("completion_tokens"), u.get("output_tokens"));
+            } else if (body.get("usageMetadata") instanceof Map<?, ?> u) {
+                in = num(u.get("promptTokenCount"), null);
+                out = num(u.get("candidatesTokenCount"), null);
+            } else if (body.get("tokens") instanceof Number n) in = n.intValue();
+        }
+        try {
+            log.accept(new Call(java.time.LocalDateTime.now().withNano(0).toString(), MODEL.get(), PURPOSE.get(),
+                    System.currentTimeMillis() - t0, in, out, result));
+        } catch (RuntimeException ignored) { }
+    }
+
+    private static int num(Object a, Object b) {
+        return a instanceof Number n ? n.intValue() : b instanceof Number m ? m.intValue() : 0;
+    }
+
     private record Reply(Map<?, ?> body, int status, long ms) {}
 
     private Reply post(String url, String json, Map<String, String> headers) throws ModelException {
@@ -46,23 +75,29 @@ final class Models {
                 .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json));
         headers.forEach(b::header);
         long t0 = System.currentTimeMillis();
+        Map<?, ?> seen = null;
         try {
             HttpResponse<String> res = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
             long ms = System.currentTimeMillis() - t0;
             Object parsed = Json.parse(res.body());
             if (!(parsed instanceof Map<?, ?> m)) throw new ModelException("unexpected answer from " + host(url));
+            seen = m;
             if (res.statusCode() == 400 && res.body().toLowerCase().contains("blocked"))
                 throw new ModelException("the model's filter refused this request", true);
             if (res.statusCode() == 401 || res.statusCode() == 403)
                 throw new ModelException("HTTP " + res.statusCode() + " from " + host(url) + ": check the API key in FirstPick settings");
             if (res.statusCode() == 429) throw new ModelException("rate limit reached: wait a minute, or rank fewer requests");
             if (res.statusCode() != 200) throw new ModelException("HTTP " + res.statusCode() + " from " + host(url) + ": " + errorText(m));
+            record(t0, m, "ok");
             return new Reply(m, res.statusCode(), ms);
         } catch (ConnectException e) {
+            record(t0, null, "can't reach " + host(url));
             throw new ModelException("can't reach " + host(url) + " (is it running?)");
         } catch (ModelException e) {
+            record(t0, seen, e.getMessage());
             throw e;
         } catch (Exception e) {
+            record(t0, null, String.valueOf(e.getMessage()));
             throw new ModelException(host(url) + ": " + e.getMessage());
         }
     }
@@ -78,6 +113,7 @@ final class Models {
     Map<String, Answer> decide(Config cfg, String state, LinkedHashMap<String, Object> questions) throws ModelException {
         Map<String, Object> body = new LinkedHashMap<>();
         Reply r;
+        MODEL.set(cfg.decisionModel);
         if (cfg.decisionModel.equals("gemini")) {
             body.put("model", cfg.geminiDecisionModel);
             body.put("input", state);
@@ -122,6 +158,7 @@ final class Models {
 
     /** One text call to whichever text model is set: Gemini, or any OpenAI-compatible endpoint (Ollama, MLX, DeepSeek). */
     private String callText(Config cfg, String prompt) throws ModelException {
+        MODEL.set(cfg.payloadModel);
         if (cfg.payloadProvider.equals("openai")) {
             if (cfg.payloadUrl.isEmpty()) throw new ModelException("set the payload endpoint URL in Settings");
             Map<String, Object> body = new LinkedHashMap<>();
