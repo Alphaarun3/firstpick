@@ -55,7 +55,7 @@ and waits up to 3 minutes each: ranking 50 different endpoints takes several min
 
 ## Use (in the FirstPick tab)
 The tab follows Burp's light or dark theme and its fonts. Across the top: **Target** (in-scope requests or all proxy
-history), **Decision model**, the text model, **Rank proxy history**, and the **Assessment** menu. On the left, the
+history), **Decision model**, the text model, **Rank proxy history**, **Crawl scope**, and the **Assessment** menu. On the left, the
 features tree. In the middle, the selected feature's **Requests** and **Test cases**. Below, the selected item.
 
 1. Add your target to Burp's scope and browse the site through Burp. Log in and use every feature.
@@ -65,6 +65,22 @@ features tree. In the middle, the selected feature's **Requests** and **Test cas
 3. Click a row. **AI notes** says what to test there and why; **Request / Response** shows both like Repeater;
    **Payloads** holds payload ideas. **Send to Repeater** (Ctrl+R) and test by hand. Right-click requests anywhere in
    Burp and choose "Rank selected with FirstPick" to rank just those.
+
+### Crawl scope (for Burp Community)
+Burp Community has no crawler, so FirstPick has a small one. Click **Crawl scope**, check the start URLs (taken from
+your in-scope history), the page limit and the wait between requests, and click **Crawl**. Then:
+- It sends **GET requests only**, and only to URLs in Burp's target scope.
+- It never follows links that look like they change something (logout, delete, reset, cancel, pay, …). It skips
+  images, fonts and other static files.
+- It finds links in HTML, redirects, robots.txt, sitemap.xml, and API paths quoted in JavaScript and JSON. Pages
+  already in your proxy history are read for links without being requested again.
+- **Crawl as me** copies the Cookie and Authorization headers from your latest request to each site, so it sees what
+  you see when logged in. Untick it to crawl as a visitor.
+- Pages it fetches appear in **Target → Site map** (not Proxy history) and are included when you rank. When it
+  finishes, it offers to rank the new endpoints. **Stop crawl** stops it after the current request.
+
+It doesn't run JavaScript, so on single-page apps browsing the app yourself still finds more. Use it only on labs and
+targets you have permission to test.
 
 **Only new requests are ranked.** Endpoints already in the saved assessment are reused at no cost; the new ones get a
 **NEW** label. Tick **Ask again about endpoints already ranked** in the cost dialog to redo everything.
@@ -140,6 +156,18 @@ The same engine is also a small Python package (`triage/`, `server.py`), handy f
     python3 try_samples.py jev              # rank made-up requests
     python3 try_payloads.py "SSRF" webhook  # one payload suggestion
     python3 -m unittest discover -s tests -t .
+
+Saved text models work the same way as in the extension. Keys are never written to disk: each saved model names
+the environment variable that holds its key. The list is in `~/.config/firstpick/text_models.json` (owner-only);
+`FIRSTPICK_TEXT_MODEL=<name>` picks one for a single run.
+
+    python3 -m triage.textmodels add DeepSeek --provider openai --model deepseek-chat \
+        --url https://api.deepseek.com/chat/completions --key-env DEEPSEEK_API_KEY
+    python3 -m triage.textmodels list        # * marks the active one
+    python3 -m triage.textmodels use DeepSeek
+    python3 -m triage.textmodels test        # one tiny call to check it answers
+
+With nothing saved, it uses Gemini (`PAYLOAD_MODEL`, key in `GEMINI_API_KEY`), as before.
 
 The extension does not use the Python; it's for development and testing only.
 

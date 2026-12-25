@@ -240,18 +240,22 @@ final class Agent {
         return m.host() + " " + r.method() + " " + path + " " + ps;
     }
 
+    /** Full requests (cookies, tokens) only ever go to a model on this machine or its network, whatever the box says. */
+    static boolean sendRaw(Config cfg) { return cfg.payloadSendRaw && cfg.textModelLocal(); }
+
     // ---- payload suggestion ----
     record Suggestion(String model, List<Map<String, String>> list, String savedTo) {}
 
     Suggestion suggestPayloads(Config cfg, Msg m, String bug) throws Models.ModelException {
         Analyze.Req r = Analyze.read(m.req(), m.resp());
-        Map<String, Object> view = Analyze.modelView(r, Analyze.ids(r), cfg.payloadSendRaw ? 2000 : 1500);
+        boolean raw = sendRaw(cfg);
+        Map<String, Object> view = Analyze.modelView(r, Analyze.ids(r), raw ? 2000 : 1500);
         String params = Analyze.inputs(r).stream().map(Analyze.Param::name).distinct().collect(Collectors.joining(", "));
-        String requestText = cfg.payloadSendRaw ? rawContext(m) : Json.write(view);
+        String requestText = raw ? rawContext(m) : Json.write(view);
         String refine = cfg.payloadRefine ? cfg.refinePrompt : null;
         Models.PURPOSE.set("Payload ideas: " + bug + " on " + m.req().method() + " " + r.path());
         Models.Payloads p = models.suggestPayloads(cfg, bug, params, requestText, cfg.payloadPrompt, refine);
-        String saved = save(cfg, bug, r, view, p, cfg.payloadSendRaw);
+        String saved = save(cfg, bug, r, view, p, raw);
         return new Suggestion(p.model(), p.list(), saved);
     }
 
@@ -267,10 +271,11 @@ final class Agent {
         for (Msg m : ordered) unique.putIfAbsent(template(m), m);
         StringBuilder b = new StringBuilder();
         int n = 0;
+        boolean raw = sendRaw(cfg);
         for (Msg m : unique.values()) {
             if (n >= 25 || b.length() > 24000) break;
             String one;
-            if (cfg.payloadSendRaw) {
+            if (raw) {
                 one = trim(rawContext(m), 1500);
             } else {
                 Analyze.Req r = Analyze.read(m.req(), m.resp());
@@ -295,7 +300,7 @@ final class Agent {
                     .append("  model ").append(t.model()).append('\n');
             b.append("# AI-generated. Review each one. Run only on a lab or a target you have written permission to test.\n\n");
             b.append(featureText(t)).append("\n# exactly what was sent to the model:\n").append(sent);
-            Files.write(f.toPath(), b.toString().getBytes(StandardCharsets.UTF_8));
+            Assessment.writeFile(f, b.toString());
             return f.getAbsolutePath();
         } catch (Exception e) {
             return null;
@@ -361,7 +366,7 @@ final class Agent {
                         .append("    ").append(x.get("why")).append("\n\n");
             if (raw) b.append("# NOTE: the full request+response were sent to a LOCAL model; the view below is only the redacted record:\n").append(Json.write(view));
             else b.append("# exactly what was sent to the model (secrets removed):\n").append(Json.write(view));
-            Files.write(f.toPath(), b.toString().getBytes(StandardCharsets.UTF_8));
+            Assessment.writeFile(f, b.toString());
             return f.getAbsolutePath();
         } catch (Exception e) {
             return null;

@@ -1,9 +1,10 @@
 """The agent as a local service for the Burp extension.
 
     python3 server.py                 http://127.0.0.1:8777
-    GET  /health
+    GET  /health    decision models, saved text model names and the active one (never keys)
     POST /triage    {"model": "jev", "items": [{"id": 1, "host": "...", "request": "raw HTTP", "response": "raw HTTP"}]}
-    POST /payloads  {"bug": "SSRF", "request": "raw HTTP", "response": "raw HTTP"}     one request, text LLM suggests inputs
+    POST /payloads  {"bug": "SSRF", "request": "raw HTTP", "response": "raw HTTP", "text_model": "DeepSeek"}
+                    one request, a text model suggests inputs; text_model is optional (default: the active one)
 
 It listens on this computer only, and refuses calls that come from a web page (they carry an Origin header, or the
 wrong Host): the pages you test in your browser must not be able to use it.
@@ -12,7 +13,7 @@ import argparse
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from triage import agent, clients, payloads
+from triage import agent, clients, payloads, textmodels
 
 MAX_BODY, MAX_ITEMS = 60_000_000, 1000
 
@@ -35,7 +36,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.allowed():
-            self.reply(200, {"ok": True, "models": clients.NAMES}) if self.path == "/health" else self.reply(404, {"error": "not found"})
+            if self.path != "/health":
+                return self.reply(404, {"error": "not found"})
+            try:
+                saved, active = textmodels.load()
+                text = {"text_models": [m.name for m in saved], "active_text_model": active}
+            except clients.ModelError as e:
+                text = {"text_models_error": str(e)}
+            self.reply(200, {"ok": True, "models": clients.NAMES, **text})
 
     def do_POST(self):
         if not self.allowed():
@@ -51,6 +59,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n))
         except (ValueError, TypeError) as e:
             return self.reply(400, {"error": f"bad input: {e}"})
+        if not isinstance(body, dict):
+            return self.reply(400, {"error": "send a JSON object"})
         if self.path == "/payloads":
             return self.payloads(body)
         try:
@@ -73,7 +83,16 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(request, str) or not request.strip():
             return self.reply(400, {"error": "request (raw HTTP) is required"})
         try:
-            result = payloads.suggest(request, str(body.get("bug", "")), str(body.get("response", "")))
+            model = None
+            name = body.get("text_model")
+            if name is not None and not isinstance(name, str):
+                return self.reply(400, {"error": "text_model must be the name of a saved text model"})
+            if name:
+                saved, _ = textmodels.load()
+                model = next((m for m in saved if m.name == name), None)
+                if model is None:
+                    return self.reply(400, {"error": "no saved text model with that name"})
+            result = payloads.suggest(request, str(body.get("bug", "")), str(body.get("response", "")), model=model)
         except clients.ModelRefused:
             return self.reply(502, {"error": "the model declined to answer for this request"})
         except clients.ModelError as e:

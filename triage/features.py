@@ -55,24 +55,21 @@ def by_rules(path: str, param_names) -> str | None:
 
 
 LABEL_PROMPT = Path(__file__).with_name("feature_label_prompt.txt")
-GEMINI_GEN = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 
-def label(lines: list, post=None, model: str | None = None) -> dict:
+def label(lines: list, post=None, model=None) -> dict:
     """Endpoints the rules can't place go to the text model together, 150 per call, not one call each.
-    Each line is "id | METHOD | path | parameter names": no values. Returns {id: feature}; unknown names become Other."""
-    from . import clients, payloads                       # late import: payloads imports agent, which imports us
+    Each line is "id | METHOD | path | parameter names": no values. Returns {id: feature}; unknown names become Other.
+    Uses the active saved text model unless one is given (a textmodels.TextModel)."""
+    from . import clients, textmodels                     # late import: avoids a cycle through agent
     post = post or clients._post
-    model = model or payloads.DEFAULT_MODEL
     feats = "\n".join(f"- {f}: {c}" for f, c in ALL.items())
     out = {}
     for i in range(0, len(lines), 150):
         prompt = LABEL_PROMPT.read_text().replace("$features", feats).replace("$endpoints", "\n".join(lines[i:i + 150]))
-        body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}}
-        raw, _ = post(GEMINI_GEN.format(model=model), body, {"x-goog-api-key": clients._key("GEMINI_API_KEY")})
+        text, _ = textmodels.ask(prompt, 0.2, model, post)
         try:
-            got = json.loads(raw["candidates"][0]["content"]["parts"][0]["text"])["features"]
+            got = json.loads(text)["features"]
             out.update({str(k).strip(): (str(v).strip() if str(v).strip() in ALL else OTHER) for k, v in got.items()})
         except (KeyError, IndexError, ValueError, TypeError, AttributeError):
             raise clients.ModelError("the model's answer could not be read") from None

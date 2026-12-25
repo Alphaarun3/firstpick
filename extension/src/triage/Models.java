@@ -71,23 +71,33 @@ final class Models {
     }
 
     private Reply post(String url, String json, Map<String, String> headers, int seconds) throws ModelException {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(seconds))
-                .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json));
-        headers.forEach(b::header);
         long t0 = System.currentTimeMillis();
+        HttpRequest req;
+        try {
+            HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url.trim())).timeout(Duration.ofSeconds(seconds))
+                    .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json));
+            headers.forEach(b::header);
+            req = b.build();
+        } catch (IllegalArgumentException e) {      // a typo in a URL or model name, or a bad character in a key
+            record(t0, null, "bad URL or setting");
+            throw new ModelException("can't use this model's URL or name (" + e.getMessage() + "): check it in FirstPick settings");
+        }
         Map<?, ?> seen = null;
         try {
-            HttpResponse<String> res = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
             long ms = System.currentTimeMillis() - t0;
-            Object parsed = Json.parse(res.body());
-            if (!(parsed instanceof Map<?, ?> m)) throw new ModelException("unexpected answer from " + host(url));
+            int code = res.statusCode();
+            Object parsed;
+            try { parsed = Json.parse(res.body()); } catch (RuntimeException e) { parsed = null; }
+            Map<?, ?> m = parsed instanceof Map<?, ?> pm ? pm : null;
             seen = m;
-            if (res.statusCode() == 400 && res.body().toLowerCase().contains("blocked"))
+            if (code == 400 && res.body().toLowerCase().contains("blocked"))
                 throw new ModelException("the model's filter refused this request", true);
-            if (res.statusCode() == 401 || res.statusCode() == 403)
-                throw new ModelException("HTTP " + res.statusCode() + " from " + host(url) + ": check the API key in FirstPick settings");
-            if (res.statusCode() == 429) throw new ModelException("rate limit reached: wait a minute, or rank fewer requests");
-            if (res.statusCode() != 200) throw new ModelException("HTTP " + res.statusCode() + " from " + host(url) + ": " + errorText(m));
+            if (code == 401 || code == 403)
+                throw new ModelException("HTTP " + code + " from " + host(url) + ": check the API key in FirstPick settings");
+            if (code == 429) throw new ModelException("rate limit reached: wait a minute, or rank fewer requests");
+            if (code != 200) throw new ModelException("HTTP " + code + " from " + host(url) + ": " + (m == null ? "not a JSON answer" : errorText(m)));
+            if (m == null) throw new ModelException("unexpected answer from " + host(url));
             record(t0, m, "ok");
             return new Reply(m, res.statusCode(), ms);
         } catch (ConnectException e) {
@@ -102,7 +112,7 @@ final class Models {
         }
     }
 
-    private static String host(String url) { return URI.create(url).getHost(); }
+    private static String host(String url) { try { return URI.create(url.trim()).getHost(); } catch (RuntimeException e) { return "the model"; } }
 
     private static String errorText(Map<?, ?> m) {
         Object e = m.get("error");
@@ -167,7 +177,7 @@ final class Models {
             body.put("temperature", 0.4);
             body.put("stream", false);
             Map<String, String> h = cfg.payloadKey.isEmpty() ? Map.of() : Map.of("Authorization", "Bearer " + cfg.payloadKey);
-            Reply r = post(cfg.payloadUrl, Json.write(body), h);
+            Reply r = post(cfg.payloadUrl, Json.write(body), h, cfg.textModelLocal() ? 180 : 60);   // local models are slow
             try {
                 var choices = (List<?>) r.body().get("choices");
                 var msg = (Map<?, ?>) ((Map<?, ?>) choices.get(0)).get("message");
@@ -309,7 +319,7 @@ final class Models {
     }
 
     private static String cut(Object o, int n) {
-        String s = o == null ? "" : o.toString();
+        String s = Assessment.plain(o == null ? "" : o.toString());    // model text is shown in Swing labels
         return s.length() > n ? s.substring(0, n) : s;
     }
 

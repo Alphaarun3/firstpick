@@ -31,8 +31,31 @@ final class Config {
 
     /** A saved text model (payloads, test cases, feature labels). Several can be saved; one is active. */
     record TextModel(String name, String provider, String model, String url, String key) {
-        boolean local() { return "openai".equals(provider) && url.matches("https?://(localhost|127\\.|10\\.|192\\.168\\.|\\[::1]).*"); }
+        boolean local() { return "openai".equals(provider) && isLocalUrl(url); }
     }
+
+    /** True only for http(s) URLs whose host is this machine or a private network address, written as an IP or as
+     *  "localhost". Hostnames like localhost.evil.example or 10.evil.example, and user@host tricks, are not local. */
+    static boolean isLocalUrl(String url) {
+        try {
+            java.net.URI u = new java.net.URI(url.trim());
+            String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(java.util.Locale.ROOT);
+            if (!scheme.equals("http") && !scheme.equals("https")) return false;
+            if (u.getRawUserInfo() != null || u.getHost() == null) return false;
+            String h = u.getHost().toLowerCase(java.util.Locale.ROOT);
+            if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
+            if (h.equals("localhost")) return true;
+            if (!h.matches("[0-9.]+") && !h.contains(":")) return false;      // a name, not an address: never resolve it
+            java.net.InetAddress a = java.net.InetAddress.getByName(h);       // literal only, so no DNS lookup
+            return a.isLoopbackAddress() || a.isSiteLocalAddress() || a.isAnyLocalAddress()
+                    || (a instanceof java.net.Inet6Address && (a.getAddress()[0] & 0xfe) == 0xfc);   // fc00::/7
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** The active text model runs on this machine or its network (only then may raw requests go to it). */
+    boolean textModelLocal() { return "openai".equals(payloadProvider) && isLocalUrl(payloadUrl); }
 
     final List<TextModel> textModels = new ArrayList<>();
     String activeTextModel = "";

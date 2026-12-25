@@ -32,7 +32,11 @@ def _post(url: str, body: dict, headers: dict, timeout: float = 60) -> tuple:
         t0 = time.perf_counter()
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read()), (time.perf_counter() - t0) * 1000
+                raw = resp.read()
+            try:
+                return json.loads(raw), (time.perf_counter() - t0) * 1000
+            except ValueError:
+                raise ModelError(f"{url.split('/')[2]} answered, but not with JSON") from None
         except urllib.error.HTTPError as e:            # never print headers: they hold the key
             text = e.read().decode(errors="replace")[:300]
             if e.code in (429, 503) and attempt < 2:

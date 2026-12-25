@@ -8,6 +8,7 @@ from pathlib import Path
 class Saving(unittest.TestCase):
     def test_writes_one_file_without_secrets(self):
         d = tempfile.mkdtemp()
+        before = os.environ.get("FIRSTPICK_RESULTS")
         os.environ["FIRSTPICK_RESULTS"] = d
         import importlib
 
@@ -25,7 +26,10 @@ class Saving(unittest.TestCase):
         self.assertIn("shop.example", text)         # host is context, kept
         self.assertNotIn("SECRETCOOKIE", text)      # the secret is not
         self.assertIn("permission", text.lower())
-        del os.environ["FIRSTPICK_RESULTS"]
+        if before is None:                          # put it back as it was, so later tests don't write to results/
+            del os.environ["FIRSTPICK_RESULTS"]
+        else:
+            os.environ["FIRSTPICK_RESULTS"] = before
         importlib.reload(payloads)
 
 

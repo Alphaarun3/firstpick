@@ -8,6 +8,7 @@ import javax.swing.table.*;
 import javax.swing.tree.*;
 import java.awt.*;
 import java.awt.event.*;
+import java.awt.font.TextAttribute;
 import java.awt.geom.RoundRectangle2D;
 import java.util.List;
 import java.util.*;
@@ -22,6 +23,8 @@ final class TriagePanel extends JPanel {
     interface Actions {
         void rank();
         void cancelRank();
+        void crawl();                       // GET-only crawl of Burp's target scope (Community has no crawler)
+        void stopCrawl();
         void toRepeater(Agent.Msg m, String tab);
         void suggest(int rowId, String bug);
         void sendPayload(int rowId, String where, String input, String bug);
@@ -56,8 +59,10 @@ final class TriagePanel extends JPanel {
     final JComboBox<String> scope = new JComboBox<>(new String[]{"In-scope requests", "All proxy history"});
     private static final String ADD_MODEL = "\uFF0B  Add model\u2026";
     final JComboBox<String> textModel = new JComboBox<>();
-    private final AccentButton rank = new AccentButton("▶  Rank proxy history");
+    private final AccentButton rank = new AccentButton("Rank proxy history");
     private final JLabel keyWarning = new JLabel();
+    private final JButton crawlButton = new JButton("Crawl scope");
+    private boolean crawling;
     private final JLabel saved = new JLabel(" ");
     private final JButton assessmentMenu = new JButton("Assessment ▾");
     private final Strip strip = new Strip();
@@ -196,6 +201,15 @@ final class TriagePanel extends JPanel {
         add(statusBar(), BorderLayout.SOUTH);
 
         keys();
+        // These show text from proxy history, imported files and models: never as HTML.
+        for (JComponent c : new JComponent[]{rowHost, rowTitle, featureTitle, featureMeta, caseRisk, caseTitle})
+            c.putClientProperty("html.disable", Boolean.TRUE);
+        for (JTable t : new JTable[]{table, caseTable, payloadTable})
+            for (int i = 0; i < t.getColumnModel().getColumnCount(); i++) {
+                TableColumn col = t.getColumnModel().getColumn(i);
+                if (col.getCellRenderer() == null) col.setCellRenderer(new DefaultTableCellRenderer());
+                if (col.getCellRenderer() instanceof JComponent r) r.putClientProperty("html.disable", Boolean.TRUE);
+            }
         addHierarchyListener(e -> {                   // Burp's theme or font may have changed while we were hidden
             if ((e.getChangeFlags() & HierarchyEvent.SHOWING_CHANGED) != 0 && isShowing()) applyLook();
         });
@@ -229,9 +243,8 @@ final class TriagePanel extends JPanel {
                 if (ADD_MODEL.equals(v)) { setForeground(look.accent()); if (i >= 0) setBorder(BorderFactory.createCompoundBorder(
                         BorderFactory.createMatteBorder(1, 0, 0, 0, look.line()), new EmptyBorder(4, 6, 4, 6))); }
                 else if (i >= 0) setBorder(new EmptyBorder(4, 6, 4, 6));
-                if (t != null && i >= 0) setText("<html>" + esc(t.name()) + " <span style='color:gray'>"
-                        + esc("gemini".equals(t.provider()) ? "Gemini" : t.local() ? "your network" : t.url().replaceAll("https?://([^/]+).*", "$1"))
-                        + "</span></html>");
+                if (t != null && i >= 0) setText(t.name() + "   \u00B7 "
+                        + ("gemini".equals(t.provider()) ? "Gemini" : t.local() ? "your network" : t.url().replaceAll("https?://([^/@]+).*", "$1")));
                 return this;
             }
         });
@@ -248,6 +261,9 @@ final class TriagePanel extends JPanel {
         left.add(field("Text model", textModel));
         rank.setToolTipText("Shows what it will cost first. Ctrl+Enter");
         left.add(rank);
+        crawlButton.setToolTipText("Visit the pages in your Burp target scope (GET only) so there is more to rank.");
+        crawlButton.addActionListener(e -> { if (crawling) act.stopCrawl(); else act.crawl(); });
+        left.add(crawlButton);
         keyWarning.setVisible(false);
         left.add(keyWarning);
         h.add(left, BorderLayout.CENTER);
@@ -646,16 +662,16 @@ final class TriagePanel extends JPanel {
         JPanel p = new JPanel(new BorderLayout());
         JPanel left = new JPanel(new BorderLayout(0, 6));
         left.setBorder(new EmptyBorder(8, 10, 8, 10));
-        JLabel help = new JLabel("<html>In Repeater, right-click a request and choose <b>Attach to FirstPick test case</b> to save it here as proof.</html>");
-        help.setName("muted");
+        JTextArea help = wrapped("In Repeater, right-click a request and choose \"Attach to FirstPick test case\" to save it here as proof.");
+        help.setForeground(look.muted());
         left.add(help, BorderLayout.NORTH);
         evidenceList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         evidenceList.setCellRenderer(new DefaultListCellRenderer() {
             @Override public Component getListCellRendererComponent(JList<?> l, Object v, int i, boolean sel, boolean f) {
                 Assessment.Evidence e = (Assessment.Evidence) v;
                 String what = e.msg().req() == null ? "" : e.msg().req().method() + " " + e.msg().req().pathWithoutQuery();
-                super.getListCellRendererComponent(l, "<html><b>" + esc(e.at().replace('T', ' ')) + "</b> &nbsp;" + esc(what)
-                        + (e.note().isBlank() ? "" : "<br>" + esc(e.note())) + "</html>", i, sel, f);
+                super.getListCellRendererComponent(l, e.at().replace('T', ' ') + "   " + what
+                        + (e.note().isBlank() ? "" : "   \u2014 " + e.note()), i, sel, f);
                 setBorder(new EmptyBorder(4, 6, 4, 6));
                 return this;
             }
@@ -762,7 +778,8 @@ final class TriagePanel extends JPanel {
     /** Ranking started or stopped: the Rank button becomes Cancel, and the progress bar shows. */
     void running(boolean on) {
         running = on;
-        rank.setText(on ? "■  Cancel ranking" : "▶  Rank proxy history");
+        rank.setText(on ? "Cancel ranking" : "Rank proxy history");
+        rank.setIcon(new Glyph(on ? 's' : 'p', 10));
         rank.revalidate();
         rank.setToolTipText(on ? "Stop asking. Requests already answered are kept." : "Shows what it will cost first. Ctrl+Enter");
         progress.setVisible(on);
@@ -771,6 +788,16 @@ final class TriagePanel extends JPanel {
         model.setEnabled(!on);
         textModel.setEnabled(!on);
         scope.setEnabled(!on);
+        crawlButton.setEnabled(!on);
+        checkKeys();
+    }
+
+    /** The crawl button becomes Stop while a crawl runs; ranking waits until it ends. */
+    void crawling(boolean on) {
+        crawling = on;
+        crawlButton.setText(on ? "Stop crawl" : "Crawl scope");
+        crawlButton.setIcon(on ? new Glyph('s', 9) : null);
+        crawlButton.revalidate();
         checkKeys();
     }
 
@@ -1063,14 +1090,27 @@ final class TriagePanel extends JPanel {
             caseLeft.add(caption("Steps"));
             for (int i = 0; i < c.steps.size(); i++) {
                 int n = i;
-                JCheckBox box = new JCheckBox("<html>" + esc(c.steps.get(i)) + "</html>", c.stepsDone.contains(i));
+                JCheckBox box = new JCheckBox("", c.stepsDone.contains(i));
                 box.setOpaque(false);
-                box.setAlignmentX(0);
+                box.setAlignmentY(0);
                 box.addActionListener(e -> {
                     synchronized (store) { if (box.isSelected()) c.stepsDone.add(n); else c.stepsDone.remove(n); }
                     act.changed();
                 });
-                caseLeft.add(box);
+                JTextArea step = wrapped(c.steps.get(i));      // plain text that wraps: Burp shows no HTML in labels
+                step.setAlignmentY(0);
+                step.addMouseListener(new MouseAdapter() { @Override public void mouseClicked(MouseEvent e) { box.doClick(); } });
+                JPanel line = new JPanel() {      // as tall as its text, never stretched by the column
+                    @Override public Dimension getMaximumSize() { return new Dimension(Integer.MAX_VALUE, getPreferredSize().height); }
+                };
+                line.setLayout(new BoxLayout(line, BoxLayout.X_AXIS));
+                line.setBorder(new EmptyBorder(1, 0, 1, 0));
+                box.setBorder(new EmptyBorder(0, 0, 0, 6));
+                line.setOpaque(false);
+                line.setAlignmentX(0);
+                line.add(box);
+                line.add(step);
+                caseLeft.add(line);
             }
         }
         section(caseLeft, "A secure app", c.expect);
@@ -1096,9 +1136,9 @@ final class TriagePanel extends JPanel {
             for (String use : c.uses) caseRight.add(useRow(use));
         }
         if (!flow.isBlank()) section(caseRight, "How " + c.feature + " works", flow);
-        JLabel from = new JLabel("<html>From " + esc(c.model) + ", " + esc(c.created.replace('T', ' '))
-                + ". AI-generated: check it before you rely on it.</html>");
-        from.setName("muted");
+        JTextArea from = wrapped("From " + c.model + ", " + c.created.replace('T', ' ')
+                + ". AI-generated: check it before you rely on it.");
+        from.setForeground(look.muted());
         from.setAlignmentX(0);
         from.setBorder(new EmptyBorder(10, 0, 0, 0));
         caseRight.add(from);
@@ -1149,6 +1189,20 @@ final class TriagePanel extends JPanel {
         b.add(rep);
         p.add(b, BorderLayout.EAST);
         return p;
+    }
+
+    /** Read-only text that wraps to its width. Burp turns off HTML in extension labels, so this replaces <html> labels. */
+    private JTextArea wrapped(String text) {
+        JTextArea t = new JTextArea(text);
+        t.setEditable(false);
+        t.setFocusable(false);
+        t.setLineWrap(true);
+        t.setWrapStyleWord(true);
+        t.setOpaque(false);
+        t.setBorder(null);
+        t.setAlignmentX(0);
+        t.setFont(look.text());
+        return t;
     }
 
     private void section(JPanel into, String title, String text) {
@@ -1257,17 +1311,18 @@ final class TriagePanel extends JPanel {
         String m = String.valueOf(model.getSelectedItem());
         String missing = "jev".equals(m) && cfg.typesafeKey.isEmpty() ? "Add your jev (TypeSafe) API key in the FirstPick settings tab to rank."
                 : "gemini".equals(m) && cfg.geminiKey.isEmpty() ? "Add your Gemini API key in the FirstPick settings tab to rank." : null;
-        keyWarning.setText(missing == null ? "" : "⚠ key needed");
+        keyWarning.setText(missing == null ? "" : "key needed");
+        keyWarning.setIcon(missing == null ? null : new Glyph('!', 12));
         keyWarning.setToolTipText(missing);
         keyWarning.setVisible(missing != null && !running);
-        rank.setEnabled(running || missing == null);
+        rank.setEnabled(running || missing == null && !crawling);
         emptyKey.setText(missing == null ? " " : missing);
     }
 
     private void updateStrip() {
         String m = String.valueOf(model.getSelectedItem());
         boolean localDecide = "laya".equals(m);
-        boolean localText = "openai".equals(cfg.payloadProvider) && cfg.payloadUrl.matches("https?://(localhost|127\\.|10\\.|192\\.168\\.|\\[::1]).*");
+        boolean localText = cfg.textModelLocal();
         String hosted = !localDecide && !localText ? m + " and " + cfg.payloadModel + " are hosted"
                 : !localDecide ? m + " is hosted" : !localText ? cfg.payloadModel + " is hosted" : null;
         strip.setText(hosted == null ? "Both models run on your own machine: requests stay here. Use on labs and targets you may test."
@@ -1678,7 +1733,11 @@ final class TriagePanel extends JPanel {
 
     /** The orange primary button. Painted here so Burp's theme can't turn it grey. */
     private final class AccentButton extends JButton {
-        AccentButton(String t) { super(t); setContentAreaFilled(false); setFocusPainted(false); setBorder(new EmptyBorder(7, 14, 7, 14)); }
+        AccentButton(String t) {
+            super(t, new Glyph('p', 10));
+            setIconTextGap(8);
+            setContentAreaFilled(false); setFocusPainted(false); setBorder(new EmptyBorder(7, 14, 7, 14));
+        }
         @Override protected void paintComponent(Graphics g) {
             Graphics2D g2 = (Graphics2D) g.create();
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
@@ -1696,6 +1755,33 @@ final class TriagePanel extends JPanel {
         }
     }
 
+    /** Small symbols drawn in the label's own colour: Burp's UI font has no ▶ ■ ⚠ glyphs (they show as boxes).
+     *  'p' play triangle, 's' stop square, '!' warning triangle. */
+    private static final class Glyph implements Icon {
+        private final char kind;
+        private final int size;
+        Glyph(char kind, int size) { this.kind = kind; this.size = size; }
+        @Override public int getIconWidth() { return size; }
+        @Override public int getIconHeight() { return size; }
+        @Override public void paintIcon(Component c, Graphics g, int x, int y) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setColor(c.getForeground());
+            int s = size;
+            switch (kind) {
+                case 'p' -> g2.fillPolygon(new int[]{x + 1, x + s, x + 1}, new int[]{y, y + s / 2, y + s}, 3);
+                case 's' -> g2.fillRect(x + 1, y + 1, s - 2, s - 2);
+                default -> {
+                    g2.setStroke(new BasicStroke(1.4f));
+                    g2.drawPolygon(new int[]{x + s / 2, x + s - 1, x}, new int[]{y, y + s - 1, y + s - 1}, 3);
+                    g2.drawLine(x + s / 2, y + s / 3, x + s / 2, y + s - 5);
+                    g2.fillRect(x + s / 2 - 1, y + s - 3, 2, 2);
+                }
+            }
+            g2.dispose();
+        }
+    }
+
     /** The privacy note under the header. Can be hidden for this session. */
     private final class Strip extends JPanel {
         private final JLabel text = new JLabel();
@@ -1703,7 +1789,8 @@ final class TriagePanel extends JPanel {
             super(new BorderLayout(8, 0));
             setBorder(new EmptyBorder(5, 14, 5, 14));
             add(text, BorderLayout.CENTER);
-            JLabel hide = new JLabel("<html><u>Hide</u></html>");
+            JLabel hide = new JLabel("Hide");
+            hide.setName("link");
             hide.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             hide.setToolTipText("Hide until Burp restarts");
             hide.addMouseListener(new MouseAdapter() {
@@ -1711,11 +1798,15 @@ final class TriagePanel extends JPanel {
             });
             add(hide, BorderLayout.EAST);
         }
-        void setText(String t) { text.setText("⚠  " + t); }
+        void setText(String t) { text.setIcon(new Glyph('!', 13)); text.setIconTextGap(8); text.setText(t); }
         @Override protected void paintComponent(Graphics g) {
             g.setColor(look.warnBg());
             g.fillRect(0, 0, getWidth(), getHeight());
-            for (Component c : getComponents()) { c.setForeground(look.warnFg()); c.setFont(look.small()); }
+            for (Component c : getComponents()) {
+                Font want = "link".equals(c.getName()) ? look.small().deriveFont(Map.of(TextAttribute.UNDERLINE, TextAttribute.UNDERLINE_ON)) : look.small();
+                if (!want.equals(c.getFont())) c.setFont(want);
+                if (!look.warnFg().equals(c.getForeground())) c.setForeground(look.warnFg());
+            }
         }
     }
 

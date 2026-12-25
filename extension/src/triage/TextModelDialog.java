@@ -86,8 +86,12 @@ final class TextModelDialog {
         tr.add(test);
         tr.add(result);
         add.accept("", tr);
-        JLabel hint = new JLabel("<html><div style='width:380px;color:gray'>The model name must match the provider's exactly, "
-                + "or the call fails with 404. A hosted model receives cleaned requests: use it only on labs and targets you may test.</div></html>");
+        JTextArea hint = new JTextArea("The model name must match the provider's exactly, "
+                + "or the call fails with 404. A hosted model receives cleaned requests: use it only on labs and targets you may test.", 3, 40);
+        hint.setEditable(false); hint.setFocusable(false); hint.setOpaque(false); hint.setBorder(null);
+        hint.setLineWrap(true); hint.setWrapStyleWord(true);
+        hint.setFont(UIManager.getFont("Label.font"));
+        hint.setForeground(UIManager.getColor("Label.disabledForeground"));
         add.accept("", hint);
 
         java.util.function.Supplier<Config.TextModel> read = () -> new Config.TextModel(name.getText().trim(), provider[0],
@@ -112,12 +116,23 @@ final class TextModelDialog {
             if (r != JOptionPane.OK_OPTION) return null;
             Config.TextModel t = read.get();
             String problem = t.name().isEmpty() ? "Give it a name."
+                    : t.name().startsWith("\uFF0B") || t.name().startsWith("<") ? "Pick a name that doesn't start with \"\uFF0B\" or \"<\"."
                     : t.model().isEmpty() ? "Enter the model name."
-                    : "openai".equals(t.provider()) && !t.url().matches("https?://.+") ? "Enter the endpoint URL (http:// or https://)."
+                    : t.model().matches(".*[\\s/?#].*") && "gemini".equals(t.provider()) ? "A Gemini model name has no spaces or slashes."
+                    : "openai".equals(t.provider()) && !validUrl(t.url()) ? "Enter the endpoint URL (http:// or https://, no spaces)."
                     : !t.name().equals(editing ? start.name() : null) && cfg.textModel(t.name()) != null ? "There is already a model called " + t.name() + "."
                     : null;
             if (problem == null) return t;
             JOptionPane.showMessageDialog(parent, problem, "Text model", JOptionPane.WARNING_MESSAGE);
+        }
+    }
+
+    static boolean validUrl(String url) {
+        try {
+            java.net.URI u = new java.net.URI(url);
+            return ("http".equalsIgnoreCase(u.getScheme()) || "https".equalsIgnoreCase(u.getScheme())) && u.getHost() != null;
+        } catch (Exception e) {
+            return false;
         }
     }
 

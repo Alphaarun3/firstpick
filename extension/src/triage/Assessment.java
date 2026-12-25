@@ -25,7 +25,7 @@ final class Assessment {
         final Set<Integer> stepsDone = new TreeSet<>();          // steps the tester ticked
         final List<Evidence> evidence = new ArrayList<>();         // requests attached from Repeater as proof
 
-        boolean touched() { return !"To do".equals(status) || !notes.isBlank(); }
+        boolean touched() { return !"To do".equals(status) || !notes.isBlank() || !stepsDone.isEmpty() || !evidence.isEmpty(); }
     }
 
     record Payloads(String bug, String model, List<Map<String, String>> list) {}
@@ -134,7 +134,7 @@ final class Assessment {
             x.put("featureBy", r.featureBy); x.put("score", r.score); x.put("same", r.same); x.put("key", r.key);
             List<Object> ts = new ArrayList<>();
             for (Score.Test t : r.tests)
-                ts.add(new LinkedHashMap<>(Map.of("name", t.name(), "score", t.score(), "bucket", t.bucket(), "why", t.why())));
+                ts.add(map("name", t.name(), "score", t.score(), "bucket", t.bucket(), "why", t.why()));
             x.put("tests", ts);
             rs.add(x);
         }
@@ -148,14 +148,14 @@ final class Assessment {
             x.put("stepsDone", new ArrayList<>(c.stepsDone));
             List<Object> ev = new ArrayList<>();
             for (Evidence e : c.evidence)
-                ev.add(new LinkedHashMap<>(Map.of("at", e.at(), "note", e.note(), "message", codec.encode(e.msg()))));
+                ev.add(map("at", e.at(), "note", e.note(), "message", codec.encode(e.msg())));
             x.put("evidence", ev);
             cs.add(x);
         }
         out.put("cases", cs);
         out.put("flows", flows);
         Map<String, Object> ps = new LinkedHashMap<>();
-        payloads.forEach((id, p) -> ps.put(String.valueOf(id), Map.of("bug", p.bug(), "model", p.model(), "list", p.list())));
+        payloads.forEach((id, p) -> ps.put(String.valueOf(id), map("bug", p.bug(), "model", p.model(), "list", p.list())));
         out.put("payloads", ps);
         List<Object> cl = new ArrayList<>();
         for (Models.Call c : calls) {
@@ -252,11 +252,27 @@ final class Assessment {
     static String b64(byte[] b) { return Base64.getEncoder().encodeToString(b); }
     static byte[] unb64(Object o) { return o == null ? null : Base64.getDecoder().decode(String.valueOf(o)); }
 
-    private static String str(Object o) { return o == null ? "" : String.valueOf(o); }
+    /** Like Map.of, but a null value is saved as "" instead of failing the whole save. */
+    private static Map<String, Object> map(Object... kv) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        for (int i = 0; i < kv.length; i += 2) m.put((String) kv[i], kv[i + 1] == null ? "" : kv[i + 1]);
+        return m;
+    }
+
+    private static String str(Object o) { return o == null ? "" : plain(String.valueOf(o)); }
+
+    /** Swing draws any label text that starts with "<html" as HTML, and its HTML loads images from any URL (on
+     *  Windows a file:// or UNC one leaks the user's NTLM hash). Text from an imported file or from a model must
+     *  never do that: a leading space makes Swing treat it as plain text. */
+    static String plain(String s) {
+        if (s == null) return "";
+        String t = s.stripLeading();
+        return t.regionMatches(true, 0, "<html", 0, 5) ? " " + t : s;
+    }
     private static int num(Object o) { return o instanceof Number n ? n.intValue() : 0; }
     private static List<?> list(Object o) { return o instanceof List<?> l ? l : List.of(); }
     private static List<String> strs(Object o) {
-        if (o instanceof List<?> l) return l.stream().map(String::valueOf).toList();
-        return o == null || String.valueOf(o).isBlank() ? List.of() : List.of(String.valueOf(o));
+        if (o instanceof List<?> l) return l.stream().map(x -> plain(String.valueOf(x))).toList();
+        return o == null || String.valueOf(o).isBlank() ? List.of() : List.of(plain(String.valueOf(o)));
     }
 }

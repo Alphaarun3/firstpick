@@ -15,13 +15,12 @@ import re
 import time
 from pathlib import Path
 
-from . import agent, clients, http_parse, redact
+from . import agent, clients, http_parse, redact, textmodels
 
 SAVE_DIR = Path(os.environ.get("FIRSTPICK_RESULTS", Path(__file__).resolve().parent.parent / "results"))
 
-GEMINI_GEN = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 PROMPT_FILE = Path(__file__).with_name("payload_prompt.txt")
-DEFAULT_MODEL = os.environ.get("PAYLOAD_MODEL", "gemini-3.5-flash-lite")
+DEFAULT_MODEL = os.environ.get("PAYLOAD_MODEL", "gemini-3.5-flash-lite")   # the default text model (see textmodels)
 
 
 def _prompt(bug: str, request: dict) -> str:
@@ -32,22 +31,24 @@ def _prompt(bug: str, request: dict) -> str:
                 .replace("$bug", bug))
 
 
-def suggest(request: str, bug: str, response: str = "", post=clients._post) -> dict:
-    """Returns {"model": ..., "payloads": [{"where","input","why"}]}. Raises clients.ModelError on failure."""
+def suggest(request: str, bug: str, response: str = "", post=clients._post, model: "textmodels.TextModel | None" = None) -> dict:
+    """Returns {"model": ..., "payloads": [{"where","input","why"}]}. Raises clients.ModelError on failure.
+    Uses the active saved text model unless one is given."""
     if not bug:
         raise clients.ModelError("no bug type was chosen for this request")
     r = http_parse.parse(request, response or "")
     view = redact.for_model(r, agent.find_ids(r))      # same cleaning as the ranking step: secrets removed
-    model = DEFAULT_MODEL
-    body = {"contents": [{"role": "user", "parts": [{"text": _prompt(bug, view)}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.4}}
-    raw, ms = post(GEMINI_GEN.format(model=model), body, {"x-goog-api-key": clients._key("GEMINI_API_KEY")})
+    t0 = time.perf_counter()
+    text, used = textmodels.ask(_prompt(bug, view), 0.4, model, post)
+    ms = (time.perf_counter() - t0) * 1000
+    model = used.model
     try:
-        text = raw["candidates"][0]["content"]["parts"][0]["text"]
         data = json.loads(text)
     except (KeyError, IndexError, ValueError, TypeError):
         raise clients.ModelError("the model's answer could not be read") from None
     items = data.get("payloads", []) if isinstance(data, dict) else data if isinstance(data, list) else []
+    if not isinstance(items, list):
+        raise clients.ModelError("the model's answer could not be read")
     out = []
     for it in items[:8]:
         if isinstance(it, dict) and it.get("input"):

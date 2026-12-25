@@ -4,6 +4,8 @@ import burp.api.montoya.BurpExtension;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.core.ByteArray;
 import burp.api.montoya.http.HttpService;
+import burp.api.montoya.http.RedirectionMode;
+import burp.api.montoya.http.RequestOptions;
 import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.params.HttpParameter;
 import burp.api.montoya.http.message.params.HttpParameterType;
@@ -97,6 +99,7 @@ public final class TriageExtension implements BurpExtension {
         });
         api.extension().registerUnloadingHandler(() -> {
             cancel.set(true);
+            crawlStop.set(true);
             worker.shutdownNow();
             saveSoon.stop();
             refreshSoon.stop();
@@ -137,6 +140,11 @@ public final class TriageExtension implements BurpExtension {
         private final SettingsPanel settings;
         Actions(SettingsPanel settings) { this.settings = settings; }
         public void rank() { rankHistory(); }
+        public void crawl() { TriageExtension.this.crawl(); }
+        public void stopCrawl() {
+            crawlStop.set(true);
+            panel.message("Stopping the crawl after the current request…");
+        }
         public void cancelRank() {
             cancel.set(true);
             panel.progress(0, 0, "Cancelling… finishing the requests already asked");
@@ -190,12 +198,153 @@ public final class TriageExtension implements BurpExtension {
             for (ProxyHttpRequestResponse p : api.proxy().history())
                 if (!scoped || p.finalRequest().isInScope())
                     out.add(new Agent.Msg(next + out.size(), p.finalRequest().httpService().host(), p.finalRequest(), p.response()));
+            synchronized (crawled) {                    // pages the crawler fetched (they aren't in proxy history)
+                for (HttpRequestResponse rr : crawled)
+                    if (!scoped || rr.request().isInScope())
+                        out.add(new Agent.Msg(next + out.size(), rr.request().httpService().host(), rr.request(), rr.response()));
+            }
             return out;
         });
     }
 
+    // ---- crawling the target scope (Burp Community has no crawler) ----
+
+    private final List<HttpRequestResponse> crawled = new ArrayList<>();
+    private final AtomicBoolean crawlStop = new AtomicBoolean();
+    private volatile boolean crawlRunning;
+
+    private void crawl() {
+        if (ranking || crawlRunning) return;
+        // What we already have: in-scope pages from proxy history and earlier crawls. Their links are read for free.
+        Map<String, String> already = new LinkedHashMap<>();
+        Set<String> origins = new LinkedHashSet<>();
+        Map<String, Map<String, String>> auth = new HashMap<>();      // host -> Cookie / Authorization, latest wins
+        for (ProxyHttpRequestResponse p : api.proxy().history()) {
+            HttpRequest r = p.finalRequest();
+            if (!r.isInScope()) continue;
+            String o = Crawler.origin(r.url());
+            if (o != null) origins.add(o + "/");
+            if ("GET".equals(r.method())) already.put(r.url(), text(p.response()));
+            Map<String, String> h = new LinkedHashMap<>();
+            for (String name : new String[]{"Cookie", "Authorization"}) {
+                String v = r.headerValue(name);
+                if (v != null && !v.isBlank()) h.put(name, v);
+            }
+            if (!h.isEmpty()) auth.merge(o, h, (a, b) -> { a.putAll(b); return a; });
+        }
+        synchronized (crawled) { for (HttpRequestResponse rr : crawled) already.put(rr.request().url(), text(rr.response())); }
+
+        JTextArea starts = new JTextArea(String.join("\n", origins), 4, 48);
+        JSpinner pages = new JSpinner(new SpinnerNumberModel(300, 10, 5000, 50));
+        JSpinner delay = new JSpinner(new SpinnerNumberModel(250, 0, 5000, 50));
+        JCheckBox asMe = new JCheckBox("Crawl as me: copy Cookie and Authorization from my latest request to each site", !auth.isEmpty());
+        asMe.setEnabled(!auth.isEmpty());
+        JPanel form = new JPanel(new GridBagLayout());
+        GridBagConstraints g = new GridBagConstraints();
+        g.gridx = 0; g.gridy = 0; g.anchor = GridBagConstraints.WEST; g.insets = new Insets(3, 0, 3, 8); g.fill = GridBagConstraints.HORIZONTAL;
+        g.gridwidth = 2;
+        form.add(line("Start URLs, one per line. Only URLs in Burp's target scope are visited.", false, false), g);
+        g.gridy++;
+        form.add(new JScrollPane(starts), g);
+        g.gridy++; g.gridwidth = 1;
+        form.add(new JLabel("Most pages"), g); g.gridx = 1; form.add(pages, g);
+        g.gridx = 0; g.gridy++;
+        form.add(new JLabel("Wait between requests (ms)"), g); g.gridx = 1; form.add(delay, g);
+        g.gridx = 0; g.gridy++; g.gridwidth = 2;
+        form.add(asMe, g);
+        g.gridy++;
+        form.add(line("GET requests only. Links that look like logout, delete, reset, cancel or pay are skipped.", false, true), g);
+        g.gridy++;
+        form.add(line("It doesn't run JavaScript: it reads API paths from scripts, but browsing the app finds more.", false, true), g);
+        g.gridy++;
+        form.add(line("Use only on labs and targets you have permission to test.", false, true), g);
+        Object[] options = {"Crawl", "Cancel"};
+        if (JOptionPane.showOptionDialog(panel, form, "Crawl the target scope", JOptionPane.OK_CANCEL_OPTION,
+                JOptionPane.PLAIN_MESSAGE, null, options, options[0]) != 0) return;
+
+        List<String> seeds = new ArrayList<>();
+        List<String> outside = new ArrayList<>();
+        for (String s : starts.getText().split("\\s+")) {
+            String u = Crawler.normalise(s);
+            if (u == null) continue;
+            if (api.scope().isInScope(u)) seeds.add(u); else outside.add(u);
+        }
+        if (seeds.isEmpty()) {
+            panel.error(outside.isEmpty() ? "Add your target to Burp's scope (Target → Scope) and give a start URL to crawl."
+                    : "Not in Burp's target scope: " + String.join(", ", outside) + ". Add it in Target → Scope first.");
+            return;
+        }
+        boolean useAuth = asMe.isSelected();
+        Crawler.Limits limits = new Crawler.Limits((Integer) pages.getValue(), 6, ((Integer) delay.getValue()).longValue(), 3);
+        RequestOptions opts = RequestOptions.requestOptions().withRedirectionMode(RedirectionMode.NEVER).withResponseTimeout(20_000);
+        Crawler.Fetcher fetch = url -> {
+            HttpRequest req = HttpRequest.httpRequestFromUrl(url);
+            Map<String, String> h = useAuth ? auth.get(Crawler.origin(url)) : null;
+            if (h != null) for (Map.Entry<String, String> e : h.entrySet()) req = req.withAddedHeader(e.getKey(), e.getValue());
+            HttpRequestResponse rr = api.http().sendRequest(req, opts);
+            if (rr == null || rr.response() == null) return null;
+            api.siteMap().add(rr);                                  // shows under Target, like a browsed page
+            synchronized (crawled) { crawled.add(rr); }
+            HttpResponse res = rr.response();
+            return new Crawler.Page(url, res.statusCode(), res.headerValue("Content-Type"), res.headerValue("Location"), text(res), rr);
+        };
+        crawlStop.set(false);
+        crawlRunning = true;
+        panel.crawling(true);
+        panel.message("Crawling " + String.join(", ", seeds) + "…" + (outside.isEmpty() ? "" : " (skipped, not in scope: " + String.join(", ", outside) + ")"));
+        long[] lastUi = {0};
+        Thread t = new Thread(() -> {
+            Crawler.Result res = null;
+            String err = null;
+            try {
+                res = new Crawler(fetch, api.scope()::isInScope, limits, crawlStop, new Crawler.Listener() {
+                    public void fetched(Crawler.Page p, int done, int queued) {
+                        long now = System.currentTimeMillis();
+                        if (now - lastUi[0] < 300) return;
+                        lastUi[0] = now;
+                        SwingUtilities.invokeLater(() -> panel.message("Crawling: " + done + " pages, " + queued + " waiting · "
+                                + p.status() + " " + Crawler.pathOf(p.url())));
+                    }
+                }).run(seeds, already);
+            } catch (RuntimeException e) {
+                err = String.valueOf(e.getMessage());
+                api.logging().logToError("FirstPick crawl: " + e);
+            }
+            Crawler.Result r = res;
+            String error = err;
+            SwingUtilities.invokeLater(() -> crawlDone(r, error));
+        }, "FirstPick crawler");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void crawlDone(Crawler.Result r, String error) {
+        crawlRunning = false;
+        panel.crawling(false);
+        if (r == null) { panel.error("The crawl stopped: " + error); return; }
+        String what = (r.stopped() ? "Crawl stopped: " : "Crawl finished: ") + r.fetched() + " pages fetched"
+                + (r.skippedRisky() > 0 ? ", " + r.skippedRisky() + " risky links skipped" : "")
+                + (r.errors() > 0 ? ", " + r.errors() + " failed" : "") + ". They're in Target → Site map.";
+        panel.message(what);
+        if (r.fetched() == 0) return;
+        int ask = JOptionPane.showConfirmDialog(panel, what + "\nRank the new endpoints now? Only ones not ranked before are asked about.",
+                "Crawl finished", JOptionPane.YES_NO_OPTION, JOptionPane.PLAIN_MESSAGE);
+        if (ask == JOptionPane.YES_OPTION) rankHistory();
+    }
+
+    /** A response body as text for link finding: text types only, at most 2 MB. */
+    private static String text(HttpResponse res) {
+        if (res == null) return "";
+        String type = String.valueOf(res.headerValue("Content-Type")).toLowerCase(Locale.ROOT);
+        boolean texty = type.contains("text") || type.contains("json") || type.contains("javascript") || type.contains("xml")
+                || type.equals("null");
+        if (!texty || res.body().length() > 2_000_000) return "";
+        return res.bodyToString();
+    }
+
     private void rank(Callable<List<Agent.Msg>> source) {
         if (ranking) return;
+        if (crawlRunning) { panel.message("Wait for the crawl to finish, or stop it, first."); return; }
         panel.message("Reading proxy history…");
         worker.submit(() -> {
             try {
@@ -226,22 +375,28 @@ public final class TriageExtension implements BurpExtension {
         boolean local = "laya".equals(cfg.decisionModel);
         JPanel box = new JPanel();
         box.setLayout(new BoxLayout(box, BoxLayout.Y_AXIS));
-        JLabel text = new JLabel();
+        JPanel text = new JPanel();
+        text.setLayout(new BoxLayout(text, BoxLayout.Y_AXIS));
+        text.setAlignmentX(0);
         JCheckBox ask = new JCheckBox("Ask again about endpoints already ranked");
         Runnable fill = () -> {
             Agent.Plan x = ask.isSelected() ? again : p;
-            StringBuilder b = new StringBuilder("<html><div style='width:430px'>");
-            b.append("<b>").append(x.requests()).append(" requests</b> in proxy history → <b>").append(x.endpoints()).append(" endpoints</b>.<br><br>");
-            if (x.known() > 0) b.append("✓ ").append(x.known()).append(" already ranked: reused from the saved assessment, <b>no cost</b>.<br>");
-            if (x.byCode() > 0) b.append("✓ ").append(x.byCode()).append(" settled by code rules (static files, no inputs): no model call.<br>");
-            b.append("→ <b>").append(x.toAsk()).append(" call").append(x.toAsk() == 1 ? "" : "s").append(" to ").append(cfg.decisionModel).append("</b>")
-                    .append(local ? " (runs on your machine)" : "").append(", one per new endpoint.<br>");
+            // plain labels, one per line: Burp shows no HTML in extension labels
+            text.removeAll();
+            text.add(line(x.requests() + " requests in proxy history, " + x.endpoints() + " endpoints.", true, false));
+            text.add(Box.createVerticalStrut(8));
+            if (x.known() > 0) text.add(line("\u2713  " + x.known() + " already ranked: reused from the saved assessment, no cost.", false, false));
+            if (x.byCode() > 0) text.add(line("\u2713  " + x.byCode() + " settled by code rules (static files, no inputs): no model call.", false, false));
+            text.add(line("\u2022  " + x.toAsk() + " call" + (x.toAsk() == 1 ? "" : "s") + " to " + cfg.decisionModel
+                    + (local ? " (runs on your machine)" : "") + ", one per new endpoint.", true, false));
             if (x.textCalls() > 0)
-                b.append("→ <b>").append(x.textCalls()).append(" call to ").append(cfg.payloadModel).append("</b> to sort ")
-                        .append(x.unclear()).append(" unclear endpoints into features.<br>");
-            if (x.toAsk() == 0 && x.textCalls() == 0) b.append("<br>Nothing new to ask about.");
-            b.append("<br><span style='color:gray'>You can cancel at any time; answers already received are kept.</span></div></html>");
-            text.setText(b.toString());
+                text.add(line("\u2022  " + x.textCalls() + " call to " + cfg.payloadModel + " to sort " + x.unclear()
+                        + " unclear endpoints into features.", true, false));
+            if (x.toAsk() == 0 && x.textCalls() == 0) text.add(line("Nothing new to ask about.", false, false));
+            text.add(Box.createVerticalStrut(8));
+            text.add(line("You can cancel at any time; answers already received are kept.", false, true));
+            text.revalidate();
+            text.repaint();
         };
         fill.run();
         ask.setToolTipText("Re-ranks everything, replacing earlier answers. Costs one call per endpoint.");
@@ -254,6 +409,15 @@ public final class TriageExtension implements BurpExtension {
         int r = JOptionPane.showOptionDialog(panel, box, "Rank proxy history", JOptionPane.OK_CANCEL_OPTION,
                 JOptionPane.PLAIN_MESSAGE, null, options, options[0]);
         return r == 0 ? ask.isSelected() : null;
+    }
+
+    /** One line of plain dialog text (bold or muted). */
+    private static JLabel line(String s, boolean bold, boolean muted) {
+        JLabel l = new JLabel(s);
+        l.setAlignmentX(0);
+        if (bold) l.setFont(l.getFont().deriveFont(Font.BOLD));
+        if (muted) l.setForeground(UIManager.getColor("Label.disabledForeground"));
+        return l;
     }
 
     private void startRanking(List<Agent.Msg> messages, Set<String> known, boolean askAgain, Agent.Plan plan) {
@@ -457,8 +621,10 @@ public final class TriageExtension implements BurpExtension {
         sum.append(" · ").append(in).append(" tokens in, ").append(out).append(" out");
         if (failed > 0) sum.append(" · ").append(failed).append(" failed");
         JPanel p = new JPanel(new BorderLayout(0, 8));
-        p.add(new JLabel("<html>" + sum + "<br><span style='color:gray'>Tokens show only where the model reports them. "
-                + "Check your provider's prices for the cost. Saved with the assessment.</span></html>"), BorderLayout.NORTH);
+        JPanel head = new JPanel(new GridLayout(2, 1, 0, 2));
+        head.add(line(sum.toString(), true, false));
+        head.add(line("Tokens show only where the model reports them. Check your provider's prices for the cost. Saved with the assessment.", false, true));
+        p.add(head, BorderLayout.NORTH);
         JScrollPane sp = new JScrollPane(t);
         sp.setPreferredSize(new Dimension(1000, 420));
         p.add(sp, BorderLayout.CENTER);
@@ -523,10 +689,12 @@ public final class TriageExtension implements BurpExtension {
                     panel.refresh();
                     panel.message(restoredText("Restored the last assessment", store.savedAt));
                 });
-            } catch (Exception e) {
+            } catch (Exception | StackOverflowError e) {
                 api.logging().logToError("FirstPick restore: " + e);
+                File aside = new File(f.getPath() + ".unreadable-" + System.currentTimeMillis());
+                String where = f.renameTo(aside) ? aside.getPath() : f.getPath();   // so the next autosave can't overwrite it
                 SwingUtilities.invokeLater(() -> panel.error("Couldn't read the saved assessment (" + e.getMessage()
-                        + "). It was left as is at " + f.getPath() + "."));
+                        + "). It was kept at " + where + "; a new one starts now."));
             }
         });
     }
@@ -578,7 +746,7 @@ public final class TriageExtension implements BurpExtension {
                     panel.refresh();
                     panel.message(restoredText("Imported " + f.getName(), store.savedAt));
                 });
-            } catch (Exception e) {
+            } catch (Exception | StackOverflowError e) {
                 SwingUtilities.invokeLater(() -> panel.error("Couldn't import " + f.getName() + ": " + e.getMessage()));
             }
         });

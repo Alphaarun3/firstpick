@@ -160,9 +160,10 @@ final class SettingsPanel extends JPanel {
         Config.TextModel t = cfg.textModel(cfg.activeTextModel);
         boolean openai = t != null && "openai".equals(t.provider());
         sendRaw.setEnabled(openai);
-        textModelInfo.setText(t == null ? " " : "<html><span style='color:gray'>" + (openai ? t.url() : "Gemini API, uses the Gemini key above")
+        textModelInfo.setForeground(UIManager.getColor("Label.disabledForeground"));   // plain text: Burp shows no HTML in labels
+        textModelInfo.setText(t == null ? " " : (openai ? t.url() : "Gemini API, uses the Gemini key above")
                 + " \u00B7 model " + t.model() + (openai ? (t.key().isEmpty() ? " \u00B7 no key" : " \u00B7 key saved") : "")
-                + (t.local() ? " \u00B7 runs on your network" : "") + "</span></html>");
+                + (t.local() ? " \u00B7 runs on your network" : ""));
     }
 
     /** Refill the list of saved text models (after a change here or in the FirstPick tab). */
