@@ -1,0 +1,13 @@
+You sort the endpoints of one web application into app features, so a tester can review them feature by feature.
+
+The features, as "name: what it covers":
+$features
+
+The endpoints, one per line, as "id | METHOD | path | parameter names". Parameter values were left out.
+$endpoints
+
+Put each endpoint in the one feature it most likely belongs to, using the feature name exactly as written above.
+Judge by what the endpoint does in the app, not by single words. Use "Other" when none of the features fits.
+
+Answer with JSON only, no other text, in this shape:
+{"features": {"<id>": "<feature name>"}}

@@ -169,6 +169,33 @@ final class Models {
         return new Payloads(cfg.payloadModel, list);
     }
 
+    /** Endpoints the path rules can't place go to the text model (e.g. DeepSeek) in one call per 150, not one per request.
+     *  Each line is "id | METHOD | path | parameter names": no values, no headers, no bodies. Returns id -> feature name;
+     *  an id the model left out or gave an unknown name gets Other. */
+    Map<String, String> labelFeatures(Config cfg, List<String> lines) throws ModelException {
+        StringBuilder features = new StringBuilder();
+        Features.ALL.forEach((name, covers) -> features.append("- ").append(name).append(": ").append(covers).append('\n'));
+        Map<String, String> out = new HashMap<>();
+        for (int from = 0; from < lines.size(); from += 150) {
+            List<String> part = lines.subList(from, Math.min(lines.size(), from + 150));
+            String prompt = Config.FEATURE_LABEL.replace("$features", features.toString().strip())
+                    .replace("$endpoints", String.join("\n", part));
+            Object data;
+            try {
+                data = Json.parse(unfence(callText(cfg, prompt)));
+            } catch (RuntimeException e) {
+                throw new ModelException("the model's answer could not be read");
+            }
+            if (!(data instanceof Map<?, ?> m) || !(m.get("features") instanceof Map<?, ?> got))
+                throw new ModelException("the model's answer had no features");
+            got.forEach((id, name) -> {
+                String n = String.valueOf(name).strip();
+                out.put(String.valueOf(id).strip(), Features.ALL.containsKey(n) ? n : Features.OTHER);
+            });
+        }
+        return out;
+    }
+
     /** Business-logic test cases for one feature: one call to the same text model as payloads (e.g. DeepSeek). */
     record FeatureTests(String model, String flow, List<Map<String, Object>> tests) {}
 

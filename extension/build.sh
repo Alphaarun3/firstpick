@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds extension/build/firstpick.jar. Needs a JDK 17 or newer and curl. Run: bash extension/build.sh
+# Builds extension/build/firstpick.jar and copies it to extension/firstpick.jar (either path works in Burp). Needs a JDK 17 or newer and curl. Run: bash extension/build.sh
 set -euo pipefail
 cd "$(dirname "$0")"
 V=2026.7
@@ -14,5 +14,7 @@ cp ../triage/payload_prompt.txt build/classes/payload_prompt.txt
 cp ../triage/refine_prompt.txt build/classes/refine_prompt.txt
 cp ../triage/features.json build/classes/features.json
 cp ../triage/feature_prompt.txt build/classes/feature_prompt.txt
+cp ../triage/feature_label_prompt.txt build/classes/feature_label_prompt.txt
 jar cf build/firstpick.jar -C build/classes .
-echo "Built: $(pwd)/build/firstpick.jar"
+cp build/firstpick.jar firstpick.jar
+echo "Built: $(pwd)/build/firstpick.jar (also copied to $(pwd)/firstpick.jar)"

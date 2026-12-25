@@ -91,7 +91,8 @@ public final class TriageExtension implements BurpExtension {
                 }
                 current = messages;
                 List<Agent.Row> rows = agent.rank(cfg, messages, text -> SwingUtilities.invokeLater(() -> panel.busy(text)));
-                SwingUtilities.invokeLater(() -> panel.show(rows));
+                String note = agent.featureNote;
+                SwingUtilities.invokeLater(() -> { panel.show(rows); if (!note.isEmpty()) panel.note(note); });
             } catch (Exception e) {
                 api.logging().logToError("FirstPick: " + e);
                 SwingUtilities.invokeLater(() -> panel.message(String.valueOf(e.getMessage())));

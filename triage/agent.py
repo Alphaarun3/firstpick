@@ -63,11 +63,11 @@ def look_at(item: dict, model: str, decide=clients.decide) -> dict:
     rule = code_rule(r, ids)
     ruled = features.by_rules(out["path"], [n for _, n, _ in r.params])
     out.update(feature=features.STATIC if rule == "static file" else ruled or features.OTHER, feature_by="rules")
+    if ruled is None and rule != "static file":       # the LLM labels these after ranking, all in one call
+        out["endpoint"] = f"{r.method} | {redact.clean_text(r.path)} | {', '.join(dict.fromkeys(n for _, n, _ in r.params))}"
     if rule:
         return {**out, "reason": rule}
     ask = {**questions.ACCESS, **(questions.IDOR if ids else {}), **(questions.VALUES if ids or inputs(r) else {})}
-    if ruled is None:
-        ask["feature"] = features.question()          # same call, one more answer
     sent = redact.for_model(r, ids)
     out.update(by="model", sent_to_model=sent)
     found = code_tests(r)
@@ -75,8 +75,6 @@ def look_at(item: dict, model: str, decide=clients.decide) -> dict:
         d = decide(model, sent, ask)
     except clients.ModelError as e:          # no answer is never "skip"
         return {**out, "bucket": "check by hand", "reason": str(e), "tests": score.tests({}, [], found)}
-    if ruled is None:
-        out.update(feature=features.from_answer(d["answers"].get("feature")), feature_by="model")
     has_text = any(http_parse.id_kind(v) not in ("number", "random") for w, _, v in inputs(r) if w != "file")
     tests = score.tests(d["answers"], [k for _, _, k in ids], found, has_text)
     top = tests[0] if tests else {"score": 0.0, "bucket": "skip", "why": "nothing here fits a test well"}
@@ -84,7 +82,23 @@ def look_at(item: dict, model: str, decide=clients.decide) -> dict:
             "answers": d["answers"], "model": d["model"], "ms": d["ms"], "tokens": d["tokens"]}
 
 
-def rank(items: list, model: str, decide=clients.decide) -> list:
+def label_features(rows: list, label=features.label) -> str:
+    """One text-model call sorts every endpoint the rules couldn't place. On failure they stay in Other."""
+    unclear = [r for r in rows if r.get("endpoint")]
+    if not unclear:
+        return ""
+    try:
+        got = label([f"{r['id']} | {r['endpoint']}" for r in unclear])
+    except clients.ModelError as e:
+        for r in unclear:
+            r["feature_by"] = f"rules; LLM failed: {e}"
+        return f"{len(unclear)} endpoints left in Other: the LLM failed ({e})."
+    for r in unclear:
+        r.update(feature=got.get(str(r["id"]), features.OTHER), feature_by="LLM")
+    return f"{len(unclear)} unclear endpoints sorted by the LLM."
+
+
+def rank(items: list, model: str, decide=clients.decide, label=features.label) -> list:
     """Ask once per endpoint, then sort. Copies are listed on the row that stands for them."""
     first, copies, cookies_seen = {}, {}, set()
     for i, it in enumerate(items):
@@ -110,4 +124,5 @@ def rank(items: list, model: str, decide=clients.decide) -> list:
         rows = list(pool.map(lambda it: look_at(it, model, decide), first.values()))
     for row, key in zip(rows, first):
         row["same"] = copies[key]
+    label_features(rows, label)
     return sorted(rows, key=lambda r: (ORDER[r["bucket"]], -r["score"]))

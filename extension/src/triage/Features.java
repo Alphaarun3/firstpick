@@ -4,11 +4,11 @@ import java.util.*;
 import java.util.regex.Pattern;
 
 /** Groups endpoints into app features (Dashboard, Change password, Add funds, Transactions...) so a tester can work
- *  feature by feature. Code rules on the path and parameter names decide first; only an endpoint they can't place
- *  gets one extra multiple-choice question in the same model call it already makes (no extra request). */
+ *  feature by feature. Code rules on the path and parameter names decide first; the endpoints they can't place go
+ *  to the text model together in one call (Models.labelFeatures). */
 final class Features {
     static final String OTHER = "Other";
-    static final String STATIC = "Static files";     // set by the code rule, never offered to the model
+    static final String STATIC = "Static files";     // set by the code rule, never offered to the LLM
 
     /** Feature -> what it covers. Order matters: the first rule that matches wins, so specific ones come first. */
     static final LinkedHashMap<String, String> ALL = new LinkedHashMap<>();
@@ -72,29 +72,4 @@ final class Features {
         if (p.isEmpty()) return "Dashboard";
         return null;
     }
-
-    /** One choice question for an endpoint the rules couldn't place. Asked in the same model call as the others. */
-    static Map<String, Object> question() {
-        Map<String, String> options = new LinkedHashMap<>();
-        ALL.forEach((f, covers) -> options.put(key(f), f + ": " + covers + "."));
-        Map<String, Object> q = new LinkedHashMap<>();
-        q.put("type", "choice");
-        q.put("instructions", "Which feature of the web application does this request belong to?");
-        q.put("criteria", options);
-        return q;
-    }
-
-    /** The model's pick, or Other when it is less than half sure: a wrong group hides an endpoint, Other doesn't. */
-    static String fromAnswer(Answer a) {
-        if (a == null || a.choice() == null) return OTHER;
-        return a.prob(a.choice()) < 0.5 ? OTHER : fromKey(a.choice());
-    }
-
-    /** Model answers use option keys; map one back to the feature name. */
-    static String fromKey(String k) {
-        for (String f : ALL.keySet()) if (key(f).equals(k)) return f;
-        return OTHER;
-    }
-
-    static String key(String feature) { return wordsOf(feature).replace(' ', '_'); }
 }

@@ -55,10 +55,11 @@ and waits up to 3 minutes each: ranking 50 different endpoints takes several min
 ### Feature groups
 Each row also gets a **Feature**: Dashboard, Login & signup, Change password, Profile & account, Add funds,
 Transfer & payments, Transactions & orders, Cart, Products & search, Messages & reviews, Files & uploads, Admin, or
-Other. Pick one in the **Feature** menu to work through that feature, or keep **Group by feature** on to see the list
-feature by feature (best first inside each). Code rules on the path and parameter names decide first; only an endpoint
-they can't place gets one more question in the model call it already makes, and a model that is less than half sure
-leaves it in Other. The words for each feature are in `triage/features.json`, used by both the extension and the
+Other. The tree on the left shows them like Burp's site map: a folder per feature, its endpoints inside, coloured by
+priority. Click a folder to list that feature, or an endpoint to jump to its row. The **Feature** menu and **Group by
+feature** do the same from the toolbar. Code rules on the path and parameter names decide first; the endpoints they
+can't place go to the text model (DeepSeek, Gemini or a local model) together in one call, as method, path and
+parameter names only (no values, headers or bodies). If that call fails they stay in Other and the status line says why. The words for each feature are in `triage/features.json`, used by both the extension and the
 Python package: edit them to fit an app, then rebuild. FirstPick doesn't crawl: it groups what is in proxy history.
 
 ### Feature test cases (business logic)

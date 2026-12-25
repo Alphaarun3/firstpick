@@ -13,7 +13,7 @@ import java.util.concurrent.*;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
-/** Read -> clean -> code rules -> ask the model -> score -> rank. It suggests what to test; it never sends a request to the target. */
+/** Read -> clean -> code rules -> ask the model -> score -> rank -> label unclear features with the LLM. It suggests what to test; it never sends a request to the target. */
 final class Agent {
     record Msg(int id, String host, HttpRequest req, HttpResponse resp) {}
 
@@ -21,6 +21,7 @@ final class Agent {
         int id;
         String bucket = "skip", method = "", host = "", path = "", reason = "", detail = "";
         String feature = Features.OTHER, featureBy = "rules";
+        String endpoint = null;          // "METHOD | path | params" when the path rules couldn't place it: the LLM labels it
         double score = 0;
         List<Score.Test> tests = List.of();
         int same = 0;
@@ -69,17 +70,18 @@ final class Agent {
         List<Score.Test> code = codeTests(r);
         String byRules = Features.byRules(row.path, r.params().stream().map(Analyze.Param::name).toList());
         if (byRules != null) row.feature = byRules;
-        if ("static file".equals(rule)) row.feature = Features.STATIC;
+        else row.endpoint = row.method + " | " + Analyze.cleanText(r.path()) + " | "
+                + r.params().stream().map(Analyze.Param::name).distinct().limit(15).collect(Collectors.joining(", "));
+        if ("static file".equals(rule)) { row.feature = Features.STATIC; row.endpoint = null; }
         if (rule != null) {
             row.reason = rule;
             row.tests = Score.tests(Map.of(), List.of(), code, true);
-            row.detail = "FEATURE: " + row.feature + "  (decided by rules)\n\nDecided by a code rule. Nothing was sent to a model.\n  " + rule;
+            row.detail = "Decided by a code rule. Nothing was sent to the decision model.\n  " + rule;
             top(row);
             return row;
         }
         boolean hasInputs = !Analyze.inputs(r).isEmpty();
         LinkedHashMap<String, Object> questions = Questions.forRequest(!ids.isEmpty(), hasInputs);
-        if (byRules == null) questions.put("feature", Features.question());   // same call, one more answer
         Map<String, Object> view = Analyze.modelView(r, ids, 1500);
         Map<String, Answer> answers;
         try {
@@ -91,17 +93,13 @@ final class Agent {
             row.detail = "No model answer: " + e.getMessage();
             return row;
         }
-        if (byRules == null && answers.get("feature") != null) {
-            row.feature = Features.fromAnswer(answers.get("feature"));
-            row.featureBy = "model";
-        }
         List<String> kinds = ids.stream().map(Analyze.Id::kind).toList();
         boolean hasText = Analyze.inputs(r).stream().anyMatch(p -> {
             String k = Analyze.idKind(p.value());
             return !"number".equals(k) && !"random".equals(k);
         });
         row.tests = Score.tests(answers, kinds, code, hasText);
-        row.detail = "FEATURE: " + row.feature + "  (decided by " + row.featureBy + ")\n\n" + detail(row.tests, answers, view);
+        row.detail = detail(row.tests, answers, view);
         top(row);
         return row;
     }
@@ -161,8 +159,35 @@ final class Agent {
         }
         List<String> keys = new ArrayList<>(first.keySet());
         for (int i = 0; i < rows.size(); i++) rows.get(i).same = copies.get(keys.get(i)).size();
+        labelFeatures(cfg, rows, progress);
         rows.sort(Comparator.comparingInt((Row r) -> ORDER.getOrDefault(r.bucket, 3)).thenComparing(r -> -r.score));
         return rows;
+    }
+
+    /** Last ranking's note about feature labelling, for the status line ("" when the rules placed everything). */
+    volatile String featureNote = "";
+
+    /** The path rules couldn't place these: one text-model call (the payload model, e.g. DeepSeek) labels them all.
+     *  If it fails they stay in Other and the reason goes in the note. */
+    private void labelFeatures(Config cfg, List<Row> rows, java.util.function.Consumer<String> progress) {
+        featureNote = "";
+        List<Row> unclear = rows.stream().filter(r -> r.endpoint != null).toList();
+        if (!unclear.isEmpty()) {
+            progress.accept("Sorting " + unclear.size() + " unclear endpoints into features with " + cfg.payloadModel + "...");
+            List<String> lines = unclear.stream().map(r -> r.id + " | " + r.endpoint).toList();
+            try {
+                Map<String, String> got = models.labelFeatures(cfg, lines);
+                for (Row r : unclear) {
+                    r.feature = got.getOrDefault(String.valueOf(r.id), Features.OTHER);
+                    r.featureBy = cfg.payloadModel;
+                }
+                featureNote = unclear.size() + " unclear endpoints sorted by " + cfg.payloadModel + ".";
+            } catch (Models.ModelException e) {
+                for (Row r : unclear) r.featureBy = "rules; " + cfg.payloadModel + " failed: " + e.getMessage();
+                featureNote = unclear.size() + " endpoints left in Other: " + cfg.payloadModel + " failed (" + e.getMessage() + ").";
+            }
+        }
+        for (Row r : rows) r.detail = "FEATURE: " + r.feature + "  (decided by " + r.featureBy + ")\n\n" + r.detail;
     }
 
     private static String template(Msg m) {

@@ -36,30 +36,51 @@ class Rules(unittest.TestCase):
     def test_last_path_segment_wins(self):
         self.assertEqual(features.by_rules("/account/transactions", []), "Transactions & orders")
 
-    def test_unsure_model_answer_stays_other(self):
-        self.assertEqual(features.from_answer({"choice": "admin", "probabilities": {"admin": 0.4}}), features.OTHER)
-        self.assertEqual(features.from_answer({"choice": "add_funds", "probabilities": {"add_funds": 0.9}}), "Add funds")
-        self.assertEqual(features.from_answer(None), features.OTHER)
-
-    def test_question_offers_every_feature_but_static(self):
-        opts = features.question()["criteria"]
-        self.assertEqual(len(opts), len(features.ALL))
-        self.assertNotIn(features.key(features.STATIC), opts)
+    def test_label_reads_one_call_and_drops_unknown_names(self):
+        sent = []
+        def post(url, body, headers):
+            sent.append(body["contents"][0]["parts"][0]["text"])
+            text = '{"features": {"1": "Cart", "2": "Made up", "3": "Admin"}}'
+            return {"candidates": [{"content": {"parts": [{"text": text}]}}]}, 5
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test"}):
+            got = features.label(["1 | GET | /xyz/frob | thing", "2 | GET | /a | ", "3 | POST | /b | role"], post=post)
+        self.assertEqual(got, {"1": "Cart", "2": features.OTHER, "3": "Admin"})
+        self.assertEqual(len(sent), 1)
+        self.assertIn("/xyz/frob", sent[0])
+        self.assertNotIn("$endpoints", sent[0])
 
 
 class InAgent(unittest.TestCase):
-    def test_rules_skip_the_feature_question(self):
+    def test_rules_place_it_without_the_llm(self):
         row = agent.look_at({"request": req("GET /wallet/add-funds?amount=5"), "response": ""}, "jev", fake())
         self.assertEqual((row["feature"], row["feature_by"]), ("Add funds", "rules"))
+        self.assertNotIn("endpoint", row)
         self.assertNotIn("feature", fake.asked)
 
-    def test_unclear_endpoint_asks_the_model(self):
-        def decide(model, state, ask):
-            d = fake()(model, state, ask)
-            d["answers"]["feature"] = {"choice": "cart", "probabilities": {"cart": 0.8}}
-            return d
-        row = agent.look_at({"request": req("GET /xyz/frob?thing=7"), "response": ""}, "jev", decide)
-        self.assertEqual((row["feature"], row["feature_by"]), ("Cart", "model"))
+    def test_unclear_endpoints_go_to_the_llm_in_one_call(self):
+        calls = []
+        def label(lines):
+            calls.append(lines)
+            return {line.split(" | ")[0]: "Cart" for line in lines}
+        items = [{"id": 1, "request": req("GET /xyz/frob?thing=7"), "response": ""},
+                 {"id": 2, "request": req("GET /qq/zork?other=1"), "response": ""},
+                 {"id": 3, "request": req("GET /wallet/add-funds?amount=5"), "response": ""}]
+        rows = {r["id"]: r for r in agent.rank(items, "jev", fake(), label)}
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls[0]), 2)
+        self.assertNotIn("7", calls[0][0].split(" | ", 1)[1])          # parameter names only, no values
+        self.assertEqual((rows[1]["feature"], rows[1]["feature_by"]), ("Cart", "LLM"))
+        self.assertEqual((rows[3]["feature"], rows[3]["feature_by"]), ("Add funds", "rules"))
+
+    def test_llm_failure_leaves_other(self):
+        from triage import clients
+        def label(lines):
+            raise clients.ModelError("no key")
+        rows = agent.rank([{"id": 1, "request": req("GET /xyz/frob?thing=7"), "response": ""}], "jev", fake(), label)
+        self.assertEqual(rows[0]["feature"], features.OTHER)
+        self.assertIn("no key", rows[0]["feature_by"])
 
     def test_static_file(self):
         row = agent.look_at({"request": req("GET /assets/images/logo.png"), "response": ""}, "jev", fake())

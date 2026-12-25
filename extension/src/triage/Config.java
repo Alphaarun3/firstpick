@@ -122,6 +122,17 @@ final class Config {
             REQUESTS (in order sent):
             $requests""");
 
+    /** Sorts the endpoints the path rules can't place into features: one text-model call for all of them. */
+    static final String FEATURE_LABEL = resource("/feature_label_prompt.txt", """
+            Sort these web app endpoints into app features. Features ("name: what it covers"):
+            $features
+
+            Endpoints ("id | METHOD | path | parameter names"):
+            $endpoints
+
+            Use each feature name exactly, or "Other" if none fits. Answer with JSON only:
+            {"features": {"<id>": "<feature name>"}}""");
+
     private static String resource(String path, String fallback) {
         try (java.io.InputStream in = Config.class.getResourceAsStream(path)) {
             if (in != null) return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);

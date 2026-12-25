@@ -1,7 +1,7 @@
 """Group endpoints into app features (Dashboard, Change password, Add funds, Transactions...).
 
 Same rules as the extension (Features.java): both read features.json. Code rules on the path and parameter names
-decide first; an endpoint they can't place gets one extra choice question in the model call it already makes.
+decide first; the endpoints they can't place go to the text model together in one call (label).
 """
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 
 _DATA = json.loads((Path(__file__).with_name("features.json")).read_text(encoding="utf-8"))
 OTHER = _DATA["other"]
-STATIC = _DATA["static"]          # set by the static-file code rule, never offered to the model
+STATIC = _DATA["static"]          # set by the static-file code rule, never offered to the LLM
 ALL = {r["feature"]: r["covers"] for r in _DATA["rules"]} | {OTHER: "anything else"}
 
 
@@ -54,19 +54,26 @@ def by_rules(path: str, param_names) -> str | None:
     return "Dashboard" if not words_of(path) else None
 
 
-def key(feature: str) -> str:
-    return words_of(feature).replace(" ", "_")
+LABEL_PROMPT = Path(__file__).with_name("feature_label_prompt.txt")
+GEMINI_GEN = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 
-def question() -> dict:
-    return {"type": "choice", "instructions": "Which feature of the web application does this request belong to?",
-            "criteria": {key(f): f"{f}: {covers}." for f, covers in ALL.items()}}
-
-
-def from_answer(answer: dict | None) -> str:
-    """The model's pick, or Other when it is less than half sure: a wrong group hides an endpoint, Other doesn't."""
-    if not answer or not answer.get("choice"):
-        return OTHER
-    if answer.get("probabilities", {}).get(answer["choice"], 0) < 0.5:
-        return OTHER
-    return next((f for f in ALL if key(f) == answer["choice"]), OTHER)
+def label(lines: list, post=None, model: str | None = None) -> dict:
+    """Endpoints the rules can't place go to the text model together, 150 per call, not one call each.
+    Each line is "id | METHOD | path | parameter names": no values. Returns {id: feature}; unknown names become Other."""
+    from . import clients, payloads                       # late import: payloads imports agent, which imports us
+    post = post or clients._post
+    model = model or payloads.DEFAULT_MODEL
+    feats = "\n".join(f"- {f}: {c}" for f, c in ALL.items())
+    out = {}
+    for i in range(0, len(lines), 150):
+        prompt = LABEL_PROMPT.read_text().replace("$features", feats).replace("$endpoints", "\n".join(lines[i:i + 150]))
+        body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}}
+        raw, _ = post(GEMINI_GEN.format(model=model), body, {"x-goog-api-key": clients._key("GEMINI_API_KEY")})
+        try:
+            got = json.loads(raw["candidates"][0]["content"]["parts"][0]["text"])["features"]
+            out.update({str(k).strip(): (str(v).strip() if str(v).strip() in ALL else OTHER) for k, v in got.items()})
+        except (KeyError, IndexError, ValueError, TypeError, AttributeError):
+            raise clients.ModelError("the model's answer could not be read") from None
+    return out

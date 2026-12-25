@@ -2,12 +2,14 @@ package triage;
 
 import javax.swing.*;
 import javax.swing.table.*;
+import javax.swing.tree.*;
 import java.awt.*;
 import java.util.List;
 import java.util.*;
 import java.util.function.*;
 
-/** The FirstPick tab: pick the model, rank the proxy history, read why, filter by bug type, send one to Repeater. */
+/** The FirstPick tab: pick the model, rank the proxy history, browse it by feature in a site-map-style tree,
+ *  read why, filter by bug type, send one to Repeater. */
 final class TriagePanel extends JPanel {
     private static final String[] COLUMNS = {"Priority", "Feature", "Score", "Test for", "Method", "Host", "Path", "Same", "Why"};
     private static final String ALL = "All bug types";
@@ -35,6 +37,13 @@ final class TriagePanel extends JPanel {
     private String payloadBug = "";
     private Consumer<String> onModel = m -> {};
     private boolean muting = false;
+    private boolean syncing = false;
+    private final DefaultMutableTreeNode treeRoot = new DefaultMutableTreeNode("All features");
+    private final DefaultTreeModel treeModel = new DefaultTreeModel(treeRoot);
+    final JTree tree = new JTree(treeModel);
+
+    /** A feature folder in the tree. */
+    private record Folder(String name, int count) { public String toString() { return name + " (" + count + ")"; } }
 
     /** Build the picked request with the chosen payload already in parameter `where`, and send it to Repeater. */
     interface PayloadSender { void send(int id, String where, String input, String bug); }
@@ -96,7 +105,18 @@ final class TriagePanel extends JPanel {
         detail.setFont(new Font(Font.MONOSPACED, Font.PLAIN, table.getFont().getSize()));
         JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, new JScrollPane(table), new JScrollPane(detail));
         split.setResizeWeight(0.6);
-        add(split, BorderLayout.CENTER);
+        tree.setRootVisible(true);
+        tree.setShowsRootHandles(true);
+        tree.getSelectionModel().setSelectionMode(TreeSelectionModel.SINGLE_TREE_SELECTION);
+        tree.setCellRenderer(new TreeCell());
+        ToolTipManager.sharedInstance().registerComponent(tree);
+        tree.addTreeSelectionListener(e -> onTreeSelect());
+        JScrollPane treeScroll = new JScrollPane(tree);
+        treeScroll.setMinimumSize(new Dimension(180, 100));
+        JSplitPane outer = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, treeScroll, split);
+        outer.setDividerLocation(300);
+        outer.setResizeWeight(0.0);
+        add(outer, BorderLayout.CENTER);
 
         toRepeater.setEnabled(false);
         suggest.setEnabled(false);
@@ -139,9 +159,9 @@ final class TriagePanel extends JPanel {
         });
         model.addActionListener(e -> { if (!muting) { showPrivacy(); onModel.accept((String) model.getSelectedItem()); } });
         filter.addActionListener(e -> applyFilter());
-        featureFilter.addActionListener(e -> applyFilter());
+        featureFilter.addActionListener(e -> { applyFilter(); if (!syncing) selectFolder(featureName(String.valueOf(featureFilter.getSelectedItem()))); });
         groupByFeature.addActionListener(e -> applyFilter());
-        featureFilter.setToolTipText("Endpoints grouped by app feature: code rules on the path first, then the model for unclear ones.");
+        featureFilter.setToolTipText("Endpoints grouped by app feature: code rules on the path first, then one text-model call for the unclear ones.");
         showPrivacy();
     }
 
@@ -184,6 +204,65 @@ final class TriagePanel extends JPanel {
         data.fireTableDataChanged();
     }
 
+    /** Tree click: the root shows everything, a folder shows its feature, an endpoint also selects its row. */
+    private void onTreeSelect() {
+        if (syncing) return;
+        TreePath path = tree.getSelectionPath();
+        if (path == null) return;
+        Object o = ((DefaultMutableTreeNode) path.getLastPathComponent()).getUserObject();
+        String feature = o instanceof Folder f ? f.name() : o instanceof Agent.Row r ? r.feature : null;
+        syncing = true;
+        try {
+            if (o instanceof Agent.Row && !ALL.equals(filter.getSelectedItem())) filter.setSelectedItem(ALL);
+            selectComboFeature(feature);
+            applyFilter();
+        } finally { syncing = false; }
+        if (o instanceof Agent.Row r)
+            for (int i = 0; i < rows.size(); i++)
+                if (rows.get(i).id == r.id) {
+                    table.setRowSelectionInterval(i, i);
+                    table.scrollRectToVisible(table.getCellRect(i, 0, true));
+                    break;
+                }
+    }
+
+    private void selectComboFeature(String feature) {
+        for (int i = 0; i < featureFilter.getItemCount(); i++) {
+            String item = featureFilter.getItemAt(i);
+            if (Objects.equals(featureName(item), feature)) { featureFilter.setSelectedIndex(i); return; }
+        }
+    }
+
+    /** Keep the tree in step when the Feature menu is used instead. */
+    private void selectFolder(String feature) {
+        syncing = true;
+        try {
+            if (feature == null) { tree.setSelectionPath(new TreePath(treeRoot)); return; }
+            for (int i = 0; i < treeRoot.getChildCount(); i++) {
+                DefaultMutableTreeNode n = (DefaultMutableTreeNode) treeRoot.getChildAt(i);
+                if (n.getUserObject() instanceof Folder f && f.name().equals(feature)) {
+                    TreePath p = new TreePath(n.getPath());
+                    tree.setSelectionPath(p);
+                    tree.scrollPathToVisible(p);
+                    return;
+                }
+            }
+        } finally { syncing = false; }
+    }
+
+    /** Rebuild the tree: one folder per feature, in feature order, holding its endpoints in priority order. */
+    private void buildTree(Map<String, Long> counts) {
+        treeRoot.removeAllChildren();
+        treeRoot.setUserObject("All features (" + all.size() + ")");
+        for (String f : counts.keySet()) {
+            DefaultMutableTreeNode folder = new DefaultMutableTreeNode(new Folder(f, counts.get(f).intValue()));
+            for (Agent.Row r : all) if (f.equals(r.feature)) folder.add(new DefaultMutableTreeNode(r, false));
+            treeRoot.add(folder);
+        }
+        treeModel.reload();
+        tree.expandPath(new TreePath(treeRoot));
+    }
+
     private static int featureOrder(String f) {
         int i = new ArrayList<>(Features.ALL.keySet()).indexOf(f);
         return i < 0 ? Integer.MAX_VALUE : i;
@@ -204,6 +283,9 @@ final class TriagePanel extends JPanel {
         featureTests.setEnabled(!all.isEmpty());
         status.setText(text);
     }
+
+    /** Add a line after the ranking summary. */
+    void note(String text) { status.setText(status.getText() + "  " + text); }
 
     void showPayloads(String text) { detail.setText(text); detail.setCaretPosition(0); }
 
@@ -238,11 +320,39 @@ final class TriagePanel extends JPanel {
         DefaultComboBoxModel<String> features = new DefaultComboBoxModel<>();
         features.addElement(ALL_FEATURES);
         counts.forEach((f, n) -> features.addElement(f + " (" + n + ")"));
-        featureFilter.setModel(features);
+        syncing = true;
+        try { featureFilter.setModel(features); buildTree(counts); } finally { syncing = false; }
         applyFilter();
         long now = all.stream().filter(r -> r.bucket.equals("test now")).count();
         message(all.size() + " requests in " + counts.size() + " features, test now: " + now
                 + ". A high score is a reason to test, not a bug.");
+    }
+
+    private static Color bucketColor(String bucket) {
+        return switch (bucket.toUpperCase(Locale.ROOT)) {
+            case "TEST NOW" -> new Color(0xD9480F);
+            case "CHECK BY HAND" -> new Color(0x9C36B5);
+            case "LATER" -> new Color(0xB08900);
+            default -> Color.GRAY;
+        };
+    }
+
+    /** Folders for features; endpoints as "METHOD /path", coloured by priority, with the host in the tooltip. */
+    private static final class TreeCell extends DefaultTreeCellRenderer {
+        @Override
+        public Component getTreeCellRendererComponent(JTree t, Object v, boolean sel, boolean exp, boolean leaf, int row, boolean focus) {
+            Object o = ((DefaultMutableTreeNode) v).getUserObject();
+            if (o instanceof Agent.Row r) {
+                super.getTreeCellRendererComponent(t, r.method + " " + r.path + (r.same == 0 ? "" : "  +" + r.same), sel, exp, true, row, focus);
+                if (!sel) setForeground(bucketColor(r.bucket));
+                setToolTipText(r.host + "  \u2022  " + r.bucket.toUpperCase(Locale.ROOT));
+            } else {
+                super.getTreeCellRendererComponent(t, v, sel, exp, false, row, focus);
+                setIcon(exp ? getOpenIcon() : getClosedIcon());
+                setToolTipText(o instanceof Folder f ? Features.ALL.getOrDefault(f.name(), "") : null);
+            }
+            return this;
+        }
     }
 
     private static final class PriorityCell extends DefaultTableCellRenderer {
